@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">QuickDrop</string>
+    <string name="overlay_channel_name">QuickDrop Overlay</string>
+    <string name="download_channel_name">Загрузки QuickDrop</string>
+    <string name="bubble_cd">Открыть QuickDrop</string>
+    <string name="paste_cd">Вставить из буфера и скачать</string>
+    <string name="folder_cd">Изменить папку сохранения</string>
+</resources>

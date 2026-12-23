@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/overlayRoot"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:padding="4dp">
+
+    <!-- Expanded pill with 2 action icons -->
+    <LinearLayout
+        android:id="@+id/expandedPanel"
+        android:layout_width="wrap_content"
+        android:layout_height="52dp"
+        android:layout_marginEnd="6dp"
+        android:background="@drawable/bg_panel_pill"
+        android:elevation="8dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="8dp"
+        android:paddingEnd="8dp"
+        android:visibility="gone">
+
+        <ImageButton
+            android:id="@+id/btnPaste"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_action_btn"
+            android:contentDescription="@string/paste_cd"
+            android:padding="9dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_paste_clipboard" />
+
+        <ImageButton
+            android:id="@+id/btnFolder"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:background="@drawable/bg_action_btn"
+            android:contentDescription="@string/folder_cd"
+            android:padding="9dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_folder_pick" />
+    </LinearLayout>
+
+    <!-- Main docked floating bubble icon -->
+    <ImageView
+        android:id="@+id/bubbleIcon"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:background="@drawable/bg_bubble_dock"
+        android:contentDescription="@string/bubble_cd"
+        android:elevation="10dp"
+        android:padding="11dp"
+        android:scaleType="fitCenter"
+        android:src="@drawable/ic_bubble_main" />
+
+</LinearLayout>

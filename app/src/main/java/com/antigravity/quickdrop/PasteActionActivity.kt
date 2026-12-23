@@ -1,0 +1,64 @@
+package com.antigravity.quickdrop
+
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+
+class PasteActionActivity : AppCompatActivity() {
+
+    private var handled = false
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && !handled) {
+            handled = true
+            readClipboardAndProceed()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+    }
+
+    private fun readClipboardAndProceed() {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = clipboard.primaryClip
+        val rawText = if (clip != null && clip.itemCount > 0) {
+            clip.getItemAt(0).coerceToText(this)?.toString()?.trim()
+        } else {
+            null
+        }
+
+        val url = extractFirstUrl(rawText)
+        if (url.isNullOrBlank()) {
+            Toast.makeText(this, "В буфере обмена нет ссылки", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+
+        val saveUri = Prefs.getSaveUri(this)
+        if (saveUri == null) {
+            Prefs.setPendingUrl(this, url)
+            Toast.makeText(this, "Выберите папку для сохранения", Toast.LENGTH_SHORT).show()
+            startActivity(Intent(this, FolderPickerActivity::class.java))
+            finish()
+            return
+        }
+
+        val serviceIntent = Intent(this, OverlayService::class.java).apply {
+            action = OverlayService.ACTION_DOWNLOAD_URL
+            putExtra(OverlayService.EXTRA_URL, url)
+        }
+        startForegroundService(serviceIntent)
+        finish()
+    }
+
+    private fun extractFirstUrl(text: String?): String? {
+        if (text.isNullOrBlank()) return null
+        val regex = Regex("https?://\\S+")
+        return regex.find(text)?.value?.trimEnd('.', ',', ')', ']', '>')
+    }
+}

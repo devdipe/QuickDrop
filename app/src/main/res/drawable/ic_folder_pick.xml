@@ -1,0 +1,14 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Folder shape -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M10.59,4.59C10.21,4.21 9.7,4 9.17,4H4C2.9,4 2,4.9 2,6V18C2,19.1 2.9,20 4,20H20C21.1,20 22,19.1 22,18V8C22,6.9 21.1,6 20,6H12L10.59,4.59ZM4,8H20V18H4V8Z" />
+    <!-- Plus / change indicator inside folder -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M12,10.25C12.41,10.25 12.75,10.59 12.75,11V12.25H14C14.41,12.25 14.75,12.59 14.75,13C14.75,13.41 14.41,13.75 14,13.75H12.75V15C12.75,15.41 12.41,15.75 12,15.75C11.59,15.75 11.25,15.41 11.25,15V13.75H10C9.59,13.75 9.25,13.41 9.25,13C9.25,12.59 9.59,12.25 10,12.25H11.25V11C11.25,10.59 11.59,10.25 12,10.25Z" />
+</vector>
