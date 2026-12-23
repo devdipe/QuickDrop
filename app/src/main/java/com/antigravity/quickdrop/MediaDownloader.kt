@@ -165,16 +165,27 @@ object MediaDownloader {
         ).distinct()
 
         var jsonStr: String? = null
+        var htmlFallback: String? = null
         for (candidate in candidateUrls) {
             val body = fetchText(candidate, redditUa)?.trimStart()
-            if (body != null && (body.startsWith("[") || body.startsWith("{"))) {
-                jsonStr = body
-                break
+            if (body != null) {
+                if (body.startsWith("[") || body.startsWith("{")) {
+                    jsonStr = body
+                    break
+                } else if (htmlFallback == null) {
+                    htmlFallback = body
+                }
             }
         }
 
         if (jsonStr == null) {
-            throw IllegalStateException("Reddit вернул HTML вместо JSON (возможно пост 18+ или блокировка запроса)")
+            // Fallback: try extracting media directly from Reddit HTML (OpenGraph / direct CDN links)
+            val html = htmlFallback ?: fetchText(resolvedUrl, USER_AGENT)
+            if (html != null) {
+                val extracted = extractMediaFromHtml(html)
+                if (extracted.isNotEmpty()) return extracted
+            }
+            throw IllegalStateException("Reddit вернул HTML вместо JSON и не удалось найти медиа на странице")
         }
 
         val arr = JSONArray(jsonStr)
@@ -228,6 +239,40 @@ object MediaDownloader {
         if (urlOverridden.isNotBlank()) {
             val ext = guessExt(urlOverridden, "jpg")
             return listOf(buildItem(urlOverridden, ext))
+        }
+
+        return emptyList()
+    }
+
+    private fun extractMediaFromHtml(html: String): List<MediaItem> {
+        val unescaped = html.replace("&amp;", "&").replace("\\u002F", "/")
+
+        // 1. Direct v.redd.it MP4 video
+        val vreddit = Regex("https?://v\\.redd\\.it/[A-Za-z0-9]+/DASH_[A-Za-z0-9_]+\\.mp4[^\"'\\s<]*")
+            .find(unescaped)?.value
+        if (!vreddit.isNullOrBlank()) {
+            return listOf(buildItem(vreddit, "mp4"))
+        }
+
+        // 2. OpenGraph video meta tag
+        val ogVideo = Regex("<meta[^>]+property=[\"']og:video(?::secure_url)?[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+            .find(unescaped)?.groupValues?.get(1)
+        if (!ogVideo.isNullOrBlank() && ogVideo.startsWith("http")) {
+            return listOf(buildItem(ogVideo, guessExt(ogVideo, "mp4")))
+        }
+
+        // 3. Direct i.redd.it image/gif
+        val ireddit = Regex("https?://i\\.redd\\.it/[A-Za-z0-9_.-]+\\.(?:gif|mp4|jpg|jpeg|png|webp)", RegexOption.IGNORE_CASE)
+            .find(unescaped)?.value
+        if (!ireddit.isNullOrBlank()) {
+            return listOf(buildItem(ireddit, guessExt(ireddit, "jpg")))
+        }
+
+        // 4. OpenGraph image meta tag
+        val ogImage = Regex("<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+            .find(unescaped)?.groupValues?.get(1)
+        if (!ogImage.isNullOrBlank() && ogImage.startsWith("http") && !ogImage.contains("redditstatic.com")) {
+            return listOf(buildItem(ogImage, guessExt(ogImage, "jpg")))
         }
 
         return emptyList()
