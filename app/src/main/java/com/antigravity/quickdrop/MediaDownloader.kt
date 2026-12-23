@@ -139,9 +139,44 @@ object MediaDownloader {
     }
 
     private fun resolveReddit(rawUrl: String): List<MediaItem> {
-        val cleanUrl = rawUrl.substringBefore('?').trimEnd('/')
-        val jsonUrl = if (cleanUrl.endsWith(".json")) cleanUrl else "$cleanUrl.json"
-        val jsonStr = fetchText(jsonUrl) ?: return emptyList()
+        val redditUa = "android:com.antigravity.quickdrop:v1.0.0 (by /u/quickdrop)"
+
+        // Follow redirects first (handles reddit.com/r/.../s/... share links and redd.it)
+        var resolvedUrl = rawUrl.substringBefore('?').trimEnd('/')
+        if (resolvedUrl.contains("/s/") || resolvedUrl.contains("redd.it/") || !resolvedUrl.contains("/comments/")) {
+            val req = Request.Builder()
+                .url(rawUrl)
+                .header("User-Agent", redditUa)
+                .build()
+            client.newCall(req).execute().use { resp ->
+                resolvedUrl = resp.request.url.toString().substringBefore('?').trimEnd('/')
+            }
+        }
+
+        val jsonPath = if (resolvedUrl.endsWith(".json")) {
+            resolvedUrl
+        } else {
+            "$resolvedUrl.json"
+        }
+
+        val candidateUrls = listOf(
+            jsonPath.replace(Regex("https?://(?:www\\.|m\\.|new\\.)?reddit\\.com"), "https://old.reddit.com") + "?raw_json=1",
+            jsonPath.replace(Regex("https?://(?:old\\.|m\\.|new\\.)?reddit\\.com"), "https://www.reddit.com") + "?raw_json=1"
+        ).distinct()
+
+        var jsonStr: String? = null
+        for (candidate in candidateUrls) {
+            val body = fetchText(candidate, redditUa)?.trimStart()
+            if (body != null && (body.startsWith("[") || body.startsWith("{"))) {
+                jsonStr = body
+                break
+            }
+        }
+
+        if (jsonStr == null) {
+            throw IllegalStateException("Reddit вернул HTML вместо JSON (возможно пост 18+ или блокировка запроса)")
+        }
+
         val arr = JSONArray(jsonStr)
         val post = arr.optJSONObject(0)
             ?.optJSONObject("data")
@@ -149,7 +184,7 @@ object MediaDownloader {
             ?.optJSONObject(0)
             ?.optJSONObject("data") ?: return emptyList()
 
-        // 1. Reddit video
+        // 1. Reddit video (also used for animated GIFs on Reddit)
         val redditVideo = post.optJSONObject("secure_media")?.optJSONObject("reddit_video")
             ?: post.optJSONObject("media")?.optJSONObject("reddit_video")
         if (redditVideo != null) {
@@ -159,7 +194,17 @@ object MediaDownloader {
             }
         }
 
-        // 2. Gallery
+        // 2. Preview reddit_video_preview (common for GIFs)
+        val previewVideo = post.optJSONObject("preview")
+            ?.optJSONObject("reddit_video_preview")
+        if (previewVideo != null) {
+            val fallback = previewVideo.optString("fallback_url").replace("&amp;", "&")
+            if (fallback.isNotBlank()) {
+                return listOf(buildItem(fallback, "mp4"))
+            }
+        }
+
+        // 3. Gallery
         val mediaMeta = post.optJSONObject("media_metadata")
         if (mediaMeta != null) {
             val result = mutableListOf<MediaItem>()
@@ -176,7 +221,7 @@ object MediaDownloader {
             if (result.isNotEmpty()) return result
         }
 
-        // 3. Direct image/gif in post url
+        // 4. Direct image/gif in post url
         val urlOverridden = post.optString("url_overridden_by_dest")
             .ifBlank { post.optString("url") }
             .replace("&amp;", "&")
@@ -188,10 +233,10 @@ object MediaDownloader {
         return emptyList()
     }
 
-    private fun fetchText(url: String): String? {
+    private fun fetchText(url: String, userAgent: String = USER_AGENT): String? {
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", USER_AGENT)
+            .header("User-Agent", userAgent)
             .build()
         return client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) null else resp.body?.string()
