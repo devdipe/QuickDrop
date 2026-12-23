@@ -278,18 +278,25 @@ object MediaDownloader {
             return listOf(buildItem(ogVideo, guessExt(ogVideo, "mp4")))
         }
 
-        // 3. Direct i.redd.it image/gif
-        val ireddit = Regex("https?://i\\.redd\\.it/[A-Za-z0-9_.-]+\\.(?:gif|mp4|jpg|jpeg|png|webp)", RegexOption.IGNORE_CASE)
-            .find(unescaped)?.value
-        if (!ireddit.isNullOrBlank()) {
-            return listOf(buildItem(ireddit, guessExt(ireddit, "jpg")))
+        // 3. All unique direct i.redd.it images/gifs (supports multi-image galleries)
+        val iredditMatches = Regex("https?://i\\.redd\\.it/[A-Za-z0-9_.-]+\\.(?:gif|mp4|jpg|jpeg|png|webp)", RegexOption.IGNORE_CASE)
+            .findAll(unescaped)
+            .map { it.value }
+            .distinct()
+            .toList()
+        if (iredditMatches.isNotEmpty()) {
+            return iredditMatches.map { buildItem(it, guessExt(it, "jpg")) }
         }
 
-        // 4. OpenGraph image meta tag
-        val ogImage = Regex("<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
-            .find(unescaped)?.groupValues?.get(1)
-        if (!ogImage.isNullOrBlank() && ogImage.startsWith("http") && !ogImage.contains("redditstatic.com")) {
-            return listOf(buildItem(ogImage, guessExt(ogImage, "jpg")))
+        // 4. All unique OpenGraph image meta tags
+        val ogImages = Regex("<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+            .findAll(unescaped)
+            .map { it.groupValues[1] }
+            .filter { it.startsWith("http") && !it.contains("redditstatic.com") }
+            .distinct()
+            .toList()
+        if (ogImages.isNotEmpty()) {
+            return ogImages.map { buildItem(it, guessExt(it, "jpg")) }
         }
 
         return emptyList()
