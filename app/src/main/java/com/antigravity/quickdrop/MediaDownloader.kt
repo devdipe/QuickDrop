@@ -102,9 +102,9 @@ object MediaDownloader {
             return resolveReddit(rawUrl)
         }
 
-        // YouTube notice (requires external extractor/yt-dlp backend for most streams)
+        // YouTube via InnerTube player API (direct progressive MP4)
         if (lower.contains("youtube.com/") || lower.contains("youtu.be/")) {
-            throw IllegalStateException("Для YouTube нужен внешний экстрактор (yt-dlp/сервер)")
+            return resolveYouTube(rawUrl)
         }
 
         return emptyList()
@@ -276,6 +276,78 @@ object MediaDownloader {
         }
 
         return emptyList()
+    }
+
+    private fun resolveYouTube(rawUrl: String): List<MediaItem> {
+        val videoId = extractYouTubeId(rawUrl)
+            ?: throw IllegalStateException("Не удалось найти ID видео YouTube в ссылке")
+
+        val payload = JSONObject().apply {
+            put("videoId", videoId)
+            put(
+                "context",
+                JSONObject().put(
+                    "client",
+                    JSONObject().apply {
+                        put("clientName", "ANDROID")
+                        put("clientVersion", "19.09.37")
+                        put("androidSdkVersion", 30)
+                        put("hl", "en")
+                        put("gl", "US")
+                    }
+                )
+            )
+        }
+
+        val req = Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .header("User-Agent", "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip")
+            .build()
+
+        val body = client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("YouTube вернул ошибку HTTP ${resp.code}")
+            }
+            resp.body?.string()
+        } ?: throw IllegalStateException("Пустой ответ от YouTube")
+
+        val root = JSONObject(body)
+        val streamingData = root.optJSONObject("streamingData")
+            ?: throw IllegalStateException("YouTube не отдал поток (возможно ограничение 18+ или приватное видео)")
+
+        val formats = streamingData.optJSONArray("formats") ?: JSONArray()
+        var bestUrl: String? = null
+        var bestHeight = -1
+
+        for (i in 0 until formats.length()) {
+            val f = formats.optJSONObject(i) ?: continue
+            val url = f.optString("url")
+            val mime = f.optString("mimeType")
+            val height = f.optInt("height", 0)
+            if (url.isNotBlank() && mime.contains("video/mp4") && height >= bestHeight) {
+                bestHeight = height
+                bestUrl = url
+            }
+        }
+
+        if (bestUrl.isNullOrBlank()) {
+            throw IllegalStateException("Не найден прямой MP4 поток для этого видео YouTube")
+        }
+
+        return listOf(buildItem(bestUrl, "mp4"))
+    }
+
+    private fun extractYouTubeId(rawUrl: String): String? {
+        val patterns = listOf(
+            Regex("(?:youtu\\.be/|youtube\\.com/(?:shorts|embed|live)/)([A-Za-z0-9_-]{11})"),
+            Regex("[?&]v=([A-Za-z0-9_-]{11})")
+        )
+        for (p in patterns) {
+            val match = p.find(rawUrl)?.groupValues?.get(1)
+            if (!match.isNullOrBlank()) return match
+        }
+        return null
     }
 
     private fun fetchText(url: String, userAgent: String = USER_AGENT): String? {
