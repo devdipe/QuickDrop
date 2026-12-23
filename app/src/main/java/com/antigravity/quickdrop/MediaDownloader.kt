@@ -179,7 +179,24 @@ object MediaDownloader {
         }
 
         if (jsonStr == null) {
-            // Fallback: try extracting media directly from Reddit HTML (OpenGraph / direct CDN links)
+            // Fallback 1: vxreddit.com embed proxy (bypasses Reddit 403 on share links & 18+ posts)
+            val vxUrl = rawUrl.replace(
+                Regex("https?://(?:www\\.|old\\.|m\\.|new\\.)?reddit\\.com"),
+                "https://vxreddit.com"
+            )
+            val vxHtml = fetchText(vxUrl, "Discordbot/2.0")
+            if (vxHtml != null) {
+                val redgifsLink = Regex("https?://(?:www\\.|v3\\.)?redgifs\\.com/(?:watch|ifr)/([A-Za-z0-9]+)", RegexOption.IGNORE_CASE)
+                    .find(vxHtml)?.value
+                if (!redgifsLink.isNullOrBlank()) {
+                    val rgItems = resolveRedgifs(redgifsLink)
+                    if (rgItems.isNotEmpty()) return rgItems
+                }
+                val extracted = extractMediaFromHtml(vxHtml)
+                if (extracted.isNotEmpty()) return extracted
+            }
+
+            // Fallback 2: try extracting media directly from Reddit HTML
             val html = htmlFallback ?: fetchText(resolvedUrl, USER_AGENT)
             if (html != null) {
                 val extracted = extractMediaFromHtml(html)
@@ -276,6 +293,36 @@ object MediaDownloader {
         }
 
         return emptyList()
+    }
+
+    private fun resolveRedgifs(rawUrl: String): List<MediaItem> {
+        val id = Regex("redgifs\\.com/(?:watch|ifr)/([A-Za-z0-9]+)", RegexOption.IGNORE_CASE)
+            .find(rawUrl)?.groupValues?.get(1)?.lowercase() ?: return emptyList()
+
+        val authReq = Request.Builder()
+            .url("https://api.redgifs.com/v2/auth/temporary")
+            .header("User-Agent", USER_AGENT)
+            .build()
+        val token = client.newCall(authReq).execute().use { resp ->
+            if (!resp.isSuccessful) return emptyList()
+            val body = resp.body?.string() ?: return emptyList()
+            JSONObject(body).optString("token")
+        }
+        if (token.isBlank()) return emptyList()
+
+        val gifReq = Request.Builder()
+            .url("https://api.redgifs.com/v2/gifs/$id")
+            .header("Authorization", "Bearer $token")
+            .header("User-Agent", USER_AGENT)
+            .build()
+        val gifJson = client.newCall(gifReq).execute().use { resp ->
+            if (!resp.isSuccessful) return emptyList()
+            resp.body?.string()
+        } ?: return emptyList()
+
+        val urls = JSONObject(gifJson).optJSONObject("gif")?.optJSONObject("urls") ?: return emptyList()
+        val mp4Url = urls.optString("hd").ifBlank { urls.optString("sd") }
+        return if (mp4Url.isNotBlank()) listOf(buildItem(mp4Url, "mp4")) else emptyList()
     }
 
     private fun resolveYouTube(rawUrl: String): List<MediaItem> {
