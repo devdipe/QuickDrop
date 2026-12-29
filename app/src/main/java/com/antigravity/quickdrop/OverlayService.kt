@@ -211,10 +211,11 @@ class OverlayService : Service() {
                 when (result) {
                     is DownloadResult.Success -> {
                         batchDone.incrementAndGet()
+                        val qualitySuffix = if (result.qualityLabel.isNotBlank()) " (${result.qualityLabel})" else ""
                         val msg = if (result.count == 1) {
-                            "Сохранено: ${result.firstFileName}"
+                            "Сохранено: ${result.firstFileName}$qualitySuffix"
                         } else {
-                            "Сохранено файлов: ${result.count}"
+                            "Сохранено файлов: ${result.count}$qualitySuffix"
                         }
                         withContext(Dispatchers.Main) {
                             if (left == 0) {

@@ -11,7 +11,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.StreamInfo
+import org.schabi.newpipe.extractor.stream.VideoStream
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -21,11 +23,17 @@ data class MediaItem(
     val mimeType: String,
     val audioCandidateUrls: List<String> = emptyList(),
     val headers: Map<String, String> = emptyMap(),
-    val detectExtFromContentType: Boolean = false
+    val detectExtFromContentType: Boolean = false,
+    val qualityLabel: String = "",
+    val fallbackUrl: String? = null
 )
 
 sealed class DownloadResult {
-    data class Success(val count: Int, val firstFileName: String) : DownloadResult()
+    data class Success(
+        val count: Int,
+        val firstFileName: String,
+        val qualityLabel: String = ""
+    ) : DownloadResult()
     data class Error(val message: String) : DownloadResult()
 }
 
@@ -83,6 +91,7 @@ object MediaDownloader {
 
         var savedCount = 0
         var firstName = ""
+        var firstQuality = ""
         val stamp = System.currentTimeMillis()
         var lastError: String? = null
         val total = items.size
@@ -109,21 +118,32 @@ object MediaDownloader {
                         scopedProgress
                     )
                     if (savedName != null) {
-                        if (firstName.isEmpty()) firstName = savedName
+                        if (firstName.isEmpty()) {
+                            firstName = savedName
+                            firstQuality = item.qualityLabel
+                        }
                         savedCount++
                         continue
                     }
                 }
 
+                val singleItem = if (!item.fallbackUrl.isNullOrBlank() && item.audioCandidateUrls.isNotEmpty()) {
+                    item.copy(url = item.fallbackUrl, audioCandidateUrls = emptyList(), qualityLabel = "360p")
+                } else {
+                    item
+                }
                 val savedName = downloadSingle(
                     context,
                     tree,
-                    item,
+                    singleItem,
                     "quickdrop_$stamp$suffix",
                     scopedProgress
                 )
                 if (savedName != null) {
-                    if (firstName.isEmpty()) firstName = savedName
+                    if (firstName.isEmpty()) {
+                        firstName = savedName
+                        firstQuality = singleItem.qualityLabel
+                    }
                     savedCount++
                 }
             } catch (e: Exception) {
@@ -133,7 +153,7 @@ object MediaDownloader {
 
         return if (savedCount > 0) {
             onProgress(100, "Готово")
-            DownloadResult.Success(savedCount, firstName)
+            DownloadResult.Success(savedCount, firstName, firstQuality)
         } else {
             val detail = if (!lastError.isNullOrBlank()) ": $lastError" else ""
             DownloadResult.Error("Не удалось сохранить файл$detail")
@@ -898,6 +918,8 @@ object MediaDownloader {
     // YouTube Videos & Shorts (via NewPipeExtractor + MediaMuxer)
     // -------------------------------------------------------------------------
 
+    private val h264Itags = setOf(160, 133, 134, 135, 212, 136, 298, 137, 299)
+
     private fun resolveYouTubeVideo(rawUrl: String): List<MediaItem> {
         ensureNewPipeInit()
 
@@ -909,72 +931,122 @@ object MediaDownloader {
         }
 
         val info = StreamInfo.getInfo(canonicalUrl)
+        val ytHeaders = mapOf("User-Agent" to NewPipeDownloader.DEFAULT_USER_AGENT)
 
-        // 1. Best adaptive H.264 (avc1) MP4 video (up to 1080p) + M4A audio -> muxed on device with sound
         val videoOnlyCandidates = info.videoOnlyStreams
             .filter { it.isUrl && it.content.isNotBlank() && it.format == MediaFormat.MPEG_4 }
 
-        val bestH264VideoOnly = videoOnlyCandidates
-            .filter { it.itagItem?.codec.orEmpty().startsWith("avc1", ignoreCase = true) }
+        val bestMuxed = info.videoStreams
+            .filter { it.isUrl && it.content.isNotBlank() && it.format == MediaFormat.MPEG_4 }
+            .maxByOrNull { resolveQualityTier(it) }
+
+        val bestAudio = info.audioStreams
+            .filter { it.isUrl && it.content.isNotBlank() && it.format == MediaFormat.M4A }
             .sortedWith(
-                compareByDescending<org.schabi.newpipe.extractor.stream.VideoStream> {
-                    val h = parseResolutionHeight(it.resolution, it.itagItem?.height ?: 0)
-                    if (h in 1..1080) 1 else 0
+                compareByDescending<org.schabi.newpipe.extractor.stream.AudioStream> {
+                    when (it.audioTrackType) {
+                        AudioTrackType.ORIGINAL -> 2
+                        null -> 1
+                        else -> 0
+                    }
+                }.thenByDescending { it.averageBitrate }
+            )
+            .firstOrNull()
+
+        // Prefer adaptive MP4 up to 1080p (using shorter side so 1080x1920 Shorts count as 1080p),
+        // then H.264 (codec OR known H.264 itag), then highest resolution, fps, and bitrate.
+        val bestAdaptive = videoOnlyCandidates
+            .sortedWith(
+                compareByDescending<VideoStream> {
+                    val tier = resolveQualityTier(it)
+                    if (tier in 1..1080) 1 else 0
                 }.thenByDescending {
-                    parseResolutionHeight(it.resolution, it.itagItem?.height ?: 0)
+                    if (isH264Stream(it)) 1 else 0
+                }.thenByDescending {
+                    resolveQualityTier(it)
+                }.thenByDescending {
+                    maxOf(it.fps, it.itagItem?.fps ?: 0)
+                }.thenByDescending {
+                    maxOf(it.bitrate, it.itagItem?.bitrate ?: 0)
                 }
             )
             .firstOrNull()
 
-        val bestAudio = info.audioStreams
-            .filter { it.isUrl && it.content.isNotBlank() && it.format == MediaFormat.M4A }
-            .maxByOrNull { it.averageBitrate }
+        val adaptiveTier = bestAdaptive?.let { resolveQualityTier(it) } ?: 0
+        val muxedTier = bestMuxed?.let { resolveQualityTier(it) } ?: 0
 
-        if (bestH264VideoOnly != null && bestAudio != null) {
+        // 1. Best adaptive MP4 (HD / 1080p60 / Shorts) + original M4A audio -> muxed on device
+        if (bestAdaptive != null && bestAudio != null && adaptiveTier >= muxedTier) {
             return listOf(
                 buildItem(
-                    bestH264VideoOnly.content,
-                    "mp4",
-                    audioCandidateUrls = listOf(bestAudio.content)
+                    url = bestAdaptive.content,
+                    ext = "mp4",
+                    audioCandidateUrls = listOf(bestAudio.content),
+                    headers = ytHeaders,
+                    qualityLabel = formatStreamQuality(bestAdaptive, adaptiveTier),
+                    fallbackUrl = bestMuxed?.content
                 )
             )
         }
 
         // 2. Fallback: progressive muxed MP4 stream (already has audio)
-        val bestMuxed = info.videoStreams
-            .filter { it.isUrl && it.content.isNotBlank() && it.format == MediaFormat.MPEG_4 }
-            .maxByOrNull { parseResolutionHeight(it.resolution, it.itagItem?.height ?: 0) }
-
         if (bestMuxed != null) {
-            return listOf(buildItem(bestMuxed.content, "mp4"))
-        }
-
-        // 3. Fallback: any adaptive MP4 + M4A audio
-        val anyVideoOnly = videoOnlyCandidates
-            .maxByOrNull { parseResolutionHeight(it.resolution, it.itagItem?.height ?: 0) }
-
-        if (anyVideoOnly != null && bestAudio != null) {
             return listOf(
                 buildItem(
-                    anyVideoOnly.content,
-                    "mp4",
-                    audioCandidateUrls = listOf(bestAudio.content)
+                    url = bestMuxed.content,
+                    ext = "mp4",
+                    headers = ytHeaders,
+                    qualityLabel = formatStreamQuality(bestMuxed, muxedTier)
                 )
             )
         }
 
-        // 4. Last resort: video-only MP4
-        if (anyVideoOnly != null) {
-            return listOf(buildItem(anyVideoOnly.content, "mp4"))
+        // 3. Last resort: adaptive stream with/without audio
+        if (bestAdaptive != null) {
+            return listOf(
+                buildItem(
+                    url = bestAdaptive.content,
+                    ext = "mp4",
+                    audioCandidateUrls = bestAudio?.let { listOf(it.content) } ?: emptyList(),
+                    headers = ytHeaders,
+                    qualityLabel = formatStreamQuality(bestAdaptive, adaptiveTier)
+                )
+            )
         }
 
         throw IllegalStateException("Не найден доступный MP4 поток для этого видео YouTube")
     }
 
-    private fun parseResolutionHeight(resolution: String?, itagHeight: Int): Int {
-        if (itagHeight > 0) return itagHeight
-        if (resolution.isNullOrBlank()) return 0
-        return Regex("(\\d{3,4})p").find(resolution)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    private fun isH264Stream(stream: VideoStream): Boolean {
+        val codec = stream.codec.orEmpty().ifBlank { stream.itagItem?.codec.orEmpty() }
+        if (codec.startsWith("avc1", ignoreCase = true)) return true
+        if (stream.itag in h264Itags) return true
+        return false
+    }
+
+    private fun resolveQualityTier(stream: VideoStream): Int {
+        val fromLabel = Regex("(\\d{3,4})p")
+            .find(stream.resolution.orEmpty())
+            ?.groupValues
+            ?.get(1)
+            ?.toIntOrNull()
+        if (fromLabel != null && fromLabel > 0) return fromLabel
+
+        val w = maxOf(stream.width, stream.itagItem?.width ?: 0)
+        val h = maxOf(stream.height, stream.itagItem?.height ?: 0)
+        // Use shorter side so vertical Shorts (1080x1920) rank as 1080p, not >1080p
+        if (w > 0 && h > 0) return minOf(w, h)
+        return maxOf(w, h)
+    }
+
+    private fun formatStreamQuality(stream: VideoStream, tier: Int): String {
+        val fps = maxOf(stream.fps, stream.itagItem?.fps ?: 0)
+        return when {
+            tier > 0 && fps >= 50 -> "${tier}p${fps}"
+            tier > 0 -> "${tier}p"
+            !stream.resolution.isNullOrBlank() -> stream.resolution
+            else -> ""
+        }
     }
 
     private fun extractYouTubeId(rawUrl: String): String? {
@@ -1032,7 +1104,9 @@ object MediaDownloader {
         ext: String,
         audioCandidateUrls: List<String> = emptyList(),
         headers: Map<String, String> = emptyMap(),
-        detectExtFromContentType: Boolean = false
+        detectExtFromContentType: Boolean = false,
+        qualityLabel: String = "",
+        fallbackUrl: String? = null
     ): MediaItem {
         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
             ?: when (ext) {
@@ -1043,6 +1117,6 @@ object MediaDownloader {
                 "webp" -> "image/webp"
                 else -> "image/jpeg"
             }
-        return MediaItem(url, ext, mime, audioCandidateUrls, headers, detectExtFromContentType)
+        return MediaItem(url, ext, mime, audioCandidateUrls, headers, detectExtFromContentType, qualityLabel, fallbackUrl)
     }
 }
