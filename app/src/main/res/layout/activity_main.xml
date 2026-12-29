@@ -25,7 +25,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
-            android:text="QuickDrop"
+            android:text="QuickDrop v1.1.0"
             android:textColor="#FFFFFF"
             android:textSize="28sp"
             android:textStyle="bold" />
@@ -35,7 +35,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
             android:gravity="center"
-            android:text="Быстрое скачивание фото, GIF и видео с Reddit, X и YouTube поверх экрана"
+            android:text="Фото, GIF и видео с Reddit, X, YouTube (видео, Shorts, сообщество) и TikTok поверх экрана"
             android:textColor="#A1A1AA"
             android:textSize="14sp" />
 

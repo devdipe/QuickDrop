@@ -4,18 +4,24 @@ import android.content.Context
 import android.net.Uri
 import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
-import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import org.schabi.newpipe.extractor.MediaFormat
+import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.stream.StreamInfo
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 data class MediaItem(
     val url: String,
     val extension: String,
-    val mimeType: String
+    val mimeType: String,
+    val audioCandidateUrls: List<String> = emptyList(),
+    val headers: Map<String, String> = emptyMap(),
+    val detectExtFromContentType: Boolean = false
 )
 
 sealed class DownloadResult {
@@ -29,18 +35,37 @@ object MediaDownloader {
         .followRedirects(true)
         .followSslRedirects(true)
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
         .build()
 
     private const val USER_AGENT =
-        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
+        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    private const val DESKTOP_USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    private const val YT_CONSENT_COOKIE = "CONSENT=YES+cb.20231215-08-p0.en+FX+999"
+
+    @Volatile
+    private var newPipeInitialized = false
+
+    private fun ensureNewPipeInit() {
+        if (!newPipeInitialized) {
+            synchronized(this) {
+                if (!newPipeInitialized) {
+                    NewPipe.init(NewPipeDownloader(client))
+                    newPipeInitialized = true
+                }
+            }
+        }
+    }
 
     fun download(context: Context, inputUrl: String, folderUri: Uri): DownloadResult {
         val tree = DocumentFile.fromTreeUri(context, folderUri)
             ?: return DownloadResult.Error("Не удалось открыть выбранную папку")
 
         val items = try {
-            resolveMediaItems(inputUrl)
+            resolveMediaItems(inputUrl.trim())
         } catch (e: Exception) {
             return DownloadResult.Error("Ошибка разбора ссылки: ${e.message ?: "неизвестно"}")
         }
@@ -52,46 +77,151 @@ object MediaDownloader {
         var savedCount = 0
         var firstName = ""
         val stamp = System.currentTimeMillis()
+        var lastError: String? = null
 
         for ((index, item) in items.withIndex()) {
-            val fileName = if (items.size == 1) {
-                "quickdrop_$stamp.${item.extension}"
-            } else {
-                "quickdrop_${stamp}_${index + 1}.${item.extension}"
-            }
+            val suffix = if (items.size == 1) "" else "_${index + 1}"
+            try {
+                if (item.audioCandidateUrls.isNotEmpty()) {
+                    val savedName = downloadAndMux(context, tree, item, "quickdrop_$stamp$suffix")
+                    if (savedName != null) {
+                        if (firstName.isEmpty()) firstName = savedName
+                        savedCount++
+                        continue
+                    }
+                }
 
-            val req = Request.Builder()
-                .url(item.url)
-                .header("User-Agent", USER_AGENT)
-                .build()
-
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use
-                val body = resp.body ?: return@use
-                val doc = tree.createFile(item.mimeType, fileName) ?: return@use
-                context.contentResolver.openOutputStream(doc.uri)?.use { out ->
-                    body.byteStream().copyTo(out)
-                } ?: return@use
-                if (firstName.isEmpty()) firstName = fileName
-                savedCount++
+                val savedName = downloadSingle(context, tree, item, "quickdrop_$stamp$suffix")
+                if (savedName != null) {
+                    if (firstName.isEmpty()) firstName = savedName
+                    savedCount++
+                }
+            } catch (e: Exception) {
+                lastError = e.message
             }
         }
 
         return if (savedCount > 0) {
             DownloadResult.Success(savedCount, firstName)
         } else {
-            DownloadResult.Error("Не удалось сохранить файл в папку")
+            val detail = if (!lastError.isNullOrBlank()) ": $lastError" else ""
+            DownloadResult.Error("Не удалось сохранить файл$detail")
         }
+    }
+
+    private fun downloadSingle(
+        context: Context,
+        tree: DocumentFile,
+        item: MediaItem,
+        baseName: String
+    ): String? {
+        val req = buildRequest(item.url, item.headers)
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("HTTP ${resp.code}")
+            }
+            val body = resp.body ?: return null
+            val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+            val finalExt = if (item.detectExtFromContentType) {
+                extFromMime(contentType) ?: item.extension
+            } else {
+                item.extension
+            }
+            val finalMime = if (item.detectExtFromContentType && !contentType.isNullOrBlank()) {
+                contentType
+            } else {
+                item.mimeType
+            }
+            val fileName = "$baseName.$finalExt"
+            val doc = tree.createFile(finalMime, fileName) ?: return null
+            context.contentResolver.openOutputStream(doc.uri)?.use { out ->
+                body.byteStream().copyTo(out)
+            } ?: return null
+            return fileName
+        }
+    }
+
+    private fun downloadAndMux(
+        context: Context,
+        tree: DocumentFile,
+        item: MediaItem,
+        baseName: String
+    ): String? {
+        val videoTemp = File.createTempFile("qd_vid_", ".mp4", context.cacheDir)
+        val audioTemp = File.createTempFile("qd_aud_", ".m4a", context.cacheDir)
+        val outTemp = File.createTempFile("qd_out_", ".mp4", context.cacheDir)
+        return try {
+            val videoOk = downloadToFile(item.url, item.headers, videoTemp)
+            if (!videoOk) return null
+
+            var audioOk = false
+            for (audioUrl in item.audioCandidateUrls) {
+                if (downloadToFile(audioUrl, item.headers, audioTemp)) {
+                    audioOk = true
+                    break
+                }
+            }
+
+            val fileToSave = if (audioOk && MediaMuxerHelper.muxVideoAndAudio(videoTemp, audioTemp, outTemp)) {
+                outTemp
+            } else {
+                videoTemp
+            }
+
+            val fileName = "$baseName.mp4"
+            val doc = tree.createFile("video/mp4", fileName) ?: return null
+            context.contentResolver.openOutputStream(doc.uri)?.use { out ->
+                fileToSave.inputStream().use { input -> input.copyTo(out) }
+            } ?: return null
+            fileName
+        } finally {
+            videoTemp.delete()
+            audioTemp.delete()
+            outTemp.delete()
+        }
+    }
+
+    private fun downloadToFile(
+        url: String,
+        headers: Map<String, String>,
+        target: File
+    ): Boolean {
+        val req = buildRequest(url, headers)
+        return try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return false
+                val body = resp.body ?: return false
+                target.outputStream().use { out ->
+                    body.byteStream().copyTo(out)
+                }
+                target.length() > 0L
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun buildRequest(url: String, headers: Map<String, String>): Request {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+        headers.forEach { (k, v) -> builder.header(k, v) }
+        return builder.build()
     }
 
     private fun resolveMediaItems(rawUrl: String): List<MediaItem> {
         val lower = rawUrl.lowercase()
 
-        // Direct media URL
+        // Direct media URL (exclude Reddit/YouTube/TikTok pages)
         val directExt = listOf("mp4", "webm", "mov", "gif", "jpg", "jpeg", "png", "webp")
             .firstOrNull { lower.substringBefore('?').endsWith(".$it") }
         if (directExt != null) {
             return listOf(buildItem(rawUrl, directExt))
+        }
+
+        // Redgifs direct link
+        if (lower.contains("redgifs.com/")) {
+            return resolveRedgifs(rawUrl)
         }
 
         // X / Twitter via FxTwitter public API
@@ -99,18 +229,38 @@ object MediaDownloader {
             return resolveX(rawUrl)
         }
 
-        // Reddit via .json endpoint
+        // TikTok videos & photo slideshows via TikWM API
+        if (lower.contains("tiktok.com/")) {
+            return resolveTikTok(rawUrl)
+        }
+
+        // Reddit posts (videos with audio, GIFs, images, galleries, Redgifs embeds)
         if (lower.contains("reddit.com/") || lower.contains("redd.it/")) {
             return resolveReddit(rawUrl)
         }
 
-        // YouTube via InnerTube player API (direct progressive MP4)
+        // YouTube Community posts (images, GIFs, multi-image carousels, attached videos)
+        if (isYouTubeCommunityUrl(rawUrl)) {
+            return resolveYouTubeCommunity(rawUrl)
+        }
+
+        // YouTube Videos & Shorts via NewPipeExtractor + MediaMuxer
         if (lower.contains("youtube.com/") || lower.contains("youtu.be/")) {
-            return resolveYouTube(rawUrl)
+            return resolveYouTubeVideo(rawUrl)
         }
 
         return emptyList()
     }
+
+    private fun isYouTubeCommunityUrl(rawUrl: String): Boolean {
+        val lower = rawUrl.lowercase()
+        if (!lower.contains("youtube.com/")) return false
+        return lower.contains("/post/") || (lower.contains("/community") && lower.contains("lb="))
+    }
+
+    // -------------------------------------------------------------------------
+    // X / Twitter
+    // -------------------------------------------------------------------------
 
     private fun resolveX(rawUrl: String): List<MediaItem> {
         val match = Regex("https?://(?:www\\.|mobile\\.)?(?:x|twitter)\\.com/([^/]+)/status/(\\d+)")
@@ -135,13 +285,83 @@ object MediaDownloader {
                 "video", "gif" -> "mp4"
                 else -> guessExt(mediaUrl, "jpg")
             }
-            result.add(buildItem(mediaUrl, ext))
+            result.add(buildItem(mediaUrl, ext, detectExtFromContentType = type != "video" && type != "gif"))
         }
         return result
     }
 
+    // -------------------------------------------------------------------------
+    // TikTok (Videos without watermark + Photo slideshows)
+    // -------------------------------------------------------------------------
+
+    private fun resolveTikTok(rawUrl: String): List<MediaItem> {
+        val formBody = FormBody.Builder()
+            .add("url", rawUrl)
+            .add("hd", "1")
+            .build()
+
+        val req = Request.Builder()
+            .url("https://www.tikwm.com/api/")
+            .post(formBody)
+            .header("User-Agent", DESKTOP_USER_AGENT)
+            .header("Accept", "application/json")
+            .build()
+
+        val jsonStr = client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("TikWM вернул HTTP ${resp.code}")
+            }
+            resp.body?.string()
+        } ?: throw IllegalStateException("Пустой ответ от TikWM")
+
+        val root = JSONObject(jsonStr)
+        val code = root.optInt("code", -1)
+        if (code != 0) {
+            val msg = root.optString("msg", "не удалось разобрать ссылку TikTok")
+            throw IllegalStateException("TikTok: $msg")
+        }
+
+        val data = root.optJSONObject("data") ?: return emptyList()
+        val ttHeaders = mapOf("Referer" to "https://www.tikwm.com/")
+
+        // 1. Photo slideshow (TikTok carousel)
+        val images = data.optJSONArray("images")
+        if (images != null && images.length() > 0) {
+            val items = mutableListOf<MediaItem>()
+            for (i in 0 until images.length()) {
+                val imgUrl = normalizeTikWmUrl(images.optString(i)) ?: continue
+                items.add(
+                    buildItem(
+                        imgUrl,
+                        guessExt(imgUrl, "jpg"),
+                        headers = ttHeaders,
+                        detectExtFromContentType = true
+                    )
+                )
+            }
+            if (items.isNotEmpty()) return items
+        }
+
+        // 2. Video (prefer HD no-watermark, then standard no-watermark, then watermarked fallback)
+        val videoUrl = normalizeTikWmUrl(data.optString("hdplay"))
+            ?: normalizeTikWmUrl(data.optString("play"))
+            ?: normalizeTikWmUrl(data.optString("wmplay"))
+            ?: return emptyList()
+
+        return listOf(buildItem(videoUrl, "mp4", headers = ttHeaders))
+    }
+
+    private fun normalizeTikWmUrl(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        return if (raw.startsWith("/")) "https://www.tikwm.com$raw" else raw
+    }
+
+    // -------------------------------------------------------------------------
+    // Reddit (Videos with audio, GIFs, Images, Galleries, Redgifs)
+    // -------------------------------------------------------------------------
+
     private fun resolveReddit(rawUrl: String): List<MediaItem> {
-        val redditUa = "android:com.antigravity.quickdrop:v1.0.0 (by /u/quickdrop)"
+        val redditUa = "android:com.antigravity.quickdrop:v1.1.0 (by /u/quickdrop)"
 
         // Follow redirects first (handles reddit.com/r/.../s/... share links and redd.it)
         var resolvedUrl = rawUrl.substringBefore('?').trimEnd('/')
@@ -150,8 +370,11 @@ object MediaDownloader {
                 .url(rawUrl)
                 .header("User-Agent", redditUa)
                 .build()
-            client.newCall(req).execute().use { resp ->
-                resolvedUrl = resp.request.url.toString().substringBefore('?').trimEnd('/')
+            try {
+                client.newCall(req).execute().use { resp ->
+                    resolvedUrl = resp.request.url.toString().substringBefore('?').trimEnd('/')
+                }
+            } catch (_: Exception) {
             }
         }
 
@@ -180,33 +403,49 @@ object MediaDownloader {
             }
         }
 
-        if (jsonStr == null) {
-            // Fallback 1: vxreddit.com embed proxy (bypasses Reddit 403 on share links & 18+ posts)
-            val vxUrl = rawUrl.replace(
-                Regex("https?://(?:www\\.|old\\.|m\\.|new\\.)?reddit\\.com"),
-                "https://vxreddit.com"
-            )
-            val vxHtml = fetchText(vxUrl, "Discordbot/2.0")
-            if (vxHtml != null) {
-                val redgifsLink = Regex("https?://(?:www\\.|v3\\.)?redgifs\\.com/(?:watch|ifr)/([A-Za-z0-9]+)", RegexOption.IGNORE_CASE)
-                    .find(vxHtml)?.value
-                if (!redgifsLink.isNullOrBlank()) {
-                    val rgItems = resolveRedgifs(redgifsLink)
-                    if (rgItems.isNotEmpty()) return rgItems
-                }
-                val extracted = extractMediaFromHtml(vxHtml)
-                if (extracted.isNotEmpty()) return extracted
+        if (jsonStr != null && jsonStr.startsWith("[")) {
+            val parsed = try {
+                parseRedditJson(jsonStr)
+            } catch (_: Exception) {
+                emptyList()
             }
-
-            // Fallback 2: try extracting media directly from Reddit HTML
-            val html = htmlFallback ?: fetchText(resolvedUrl, USER_AGENT)
-            if (html != null) {
-                val extracted = extractMediaFromHtml(html)
-                if (extracted.isNotEmpty()) return extracted
-            }
-            throw IllegalStateException("Reddit вернул HTML вместо JSON и не удалось найти медиа на странице")
+            if (parsed.isNotEmpty()) return parsed
         }
 
+        // Fallback 1: vxreddit.com embed proxy (bypasses Reddit 403 on share links & 18+ posts)
+        val vxUrl = rawUrl.replace(
+            Regex("https?://(?:www\\.|old\\.|m\\.|new\\.)?reddit\\.com"),
+            "https://vxreddit.com"
+        )
+        val vxHtml = fetchText(vxUrl, "Discordbot/2.0")
+        if (vxHtml != null) {
+            val redgifsLink = Regex("https?://(?:www\\.|v3\\.)?redgifs\\.com/(?:watch|ifr)/([A-Za-z0-9]+)", RegexOption.IGNORE_CASE)
+                .find(vxHtml)?.value
+            if (!redgifsLink.isNullOrBlank()) {
+                val rgItems = resolveRedgifs(redgifsLink)
+                if (rgItems.isNotEmpty()) return rgItems
+            }
+            val extracted = extractMediaFromHtml(vxHtml)
+            if (extracted.isNotEmpty()) return extracted
+        }
+
+        // Fallback 2: direct Reddit HTML
+        val html = htmlFallback ?: fetchText(resolvedUrl, DESKTOP_USER_AGENT)
+        if (html != null) {
+            val redgifsLink = Regex("https?://(?:www\\.|v3\\.)?redgifs\\.com/(?:watch|ifr)/([A-Za-z0-9]+)", RegexOption.IGNORE_CASE)
+                .find(html)?.value
+            if (!redgifsLink.isNullOrBlank()) {
+                val rgItems = resolveRedgifs(redgifsLink)
+                if (rgItems.isNotEmpty()) return rgItems
+            }
+            val extracted = extractMediaFromHtml(html)
+            if (extracted.isNotEmpty()) return extracted
+        }
+
+        throw IllegalStateException("Не удалось извлечь медиа с Reddit (возможно пост удалён или закрыт)")
+    }
+
+    private fun parseRedditJson(jsonStr: String): List<MediaItem> {
         val arr = JSONArray(jsonStr)
         val post = arr.optJSONObject(0)
             ?.optJSONObject("data")
@@ -214,18 +453,23 @@ object MediaDownloader {
             ?.optJSONObject(0)
             ?.optJSONObject("data") ?: return emptyList()
 
-        // 1. Reddit video (also used for animated GIFs on Reddit)
-        val redditVideo = post.optJSONObject("secure_media")?.optJSONObject("reddit_video")
-            ?: post.optJSONObject("media")?.optJSONObject("reddit_video")
+        // Follow crosspost if current post has no direct media
+        val target = post.optJSONArray("crosspost_parent_list")?.optJSONObject(0) ?: post
+
+        // 1. Reddit hosted video (with DASH audio muxing candidates)
+        val redditVideo = target.optJSONObject("secure_media")?.optJSONObject("reddit_video")
+            ?: target.optJSONObject("media")?.optJSONObject("reddit_video")
         if (redditVideo != null) {
             val fallback = redditVideo.optString("fallback_url").replace("&amp;", "&")
             if (fallback.isNotBlank()) {
-                return listOf(buildItem(fallback, "mp4"))
+                val isGif = redditVideo.optBoolean("is_gif", false)
+                val audioUrls = if (isGif) emptyList() else buildRedditAudioCandidates(fallback)
+                return listOf(buildItem(fallback, "mp4", audioCandidateUrls = audioUrls))
             }
         }
 
-        // 2. Preview reddit_video_preview (common for GIFs)
-        val previewVideo = post.optJSONObject("preview")
+        // 2. Preview reddit_video_preview (animated GIFs)
+        val previewVideo = target.optJSONObject("preview")
             ?.optJSONObject("reddit_video_preview")
         if (previewVideo != null) {
             val fallback = previewVideo.optString("fallback_url").replace("&amp;", "&")
@@ -234,60 +478,145 @@ object MediaDownloader {
             }
         }
 
-        // 3. Gallery
-        val mediaMeta = post.optJSONObject("media_metadata")
+        // 3. Redgifs link inside post
+        val destUrl = target.optString("url_overridden_by_dest")
+            .ifBlank { target.optString("url") }
+            .replace("&amp;", "&")
+        if (destUrl.contains("redgifs.com/", ignoreCase = true)) {
+            val rgItems = resolveRedgifs(destUrl)
+            if (rgItems.isNotEmpty()) return rgItems
+        }
+
+        // 4. Multi-image / GIF gallery (preserve exact order via gallery_data)
+        val mediaMeta = target.optJSONObject("media_metadata")
         if (mediaMeta != null) {
+            val orderedIds = mutableListOf<String>()
+            val galleryItems = target.optJSONObject("gallery_data")?.optJSONArray("items")
+            if (galleryItems != null) {
+                for (i in 0 until galleryItems.length()) {
+                    val id = galleryItems.optJSONObject(i)?.optString("media_id")
+                    if (!id.isNullOrBlank()) orderedIds.add(id)
+                }
+            }
+            if (orderedIds.isEmpty()) {
+                val keys = mediaMeta.keys()
+                while (keys.hasNext()) orderedIds.add(keys.next())
+            }
+
             val result = mutableListOf<MediaItem>()
-            val keys = mediaMeta.keys()
-            while (keys.hasNext()) {
-                val key = keys.next()
+            for (key in orderedIds) {
                 val obj = mediaMeta.optJSONObject(key) ?: continue
                 val s = obj.optJSONObject("s") ?: continue
-                val u = s.optString("u").ifBlank { s.optString("gif") }.replace("&amp;", "&")
-                if (u.isNotBlank()) {
-                    result.add(buildItem(u, guessExt(u, "jpg")))
+                val mp4 = s.optString("mp4").replace("&amp;", "&")
+                val gif = s.optString("gif").replace("&amp;", "&")
+                val img = s.optString("u").replace("&amp;", "&")
+                val chosen = gif.ifBlank { mp4 }.ifBlank { img }
+                if (chosen.isNotBlank()) {
+                    val defaultExt = when {
+                        gif.isNotBlank() -> "gif"
+                        mp4.isNotBlank() -> "mp4"
+                        else -> "jpg"
+                    }
+                    result.add(
+                        buildItem(
+                            chosen,
+                            guessExt(chosen, defaultExt),
+                            detectExtFromContentType = true
+                        )
+                    )
                 }
             }
             if (result.isNotEmpty()) return result
         }
 
-        // 4. Direct image/gif in post url
-        val urlOverridden = post.optString("url_overridden_by_dest")
-            .ifBlank { post.optString("url") }
-            .replace("&amp;", "&")
-        if (urlOverridden.isNotBlank()) {
-            val ext = guessExt(urlOverridden, "jpg")
-            return listOf(buildItem(urlOverridden, ext))
+        // 5. Preview variants (mp4 / gif)
+        val previewVariants = target.optJSONObject("preview")
+            ?.optJSONArray("images")
+            ?.optJSONObject(0)
+            ?.optJSONObject("variants")
+        if (previewVariants != null) {
+            val mp4Url = previewVariants.optJSONObject("mp4")
+                ?.optJSONObject("source")
+                ?.optString("url")
+                ?.replace("&amp;", "&")
+            if (!mp4Url.isNullOrBlank()) {
+                return listOf(buildItem(mp4Url, "mp4"))
+            }
+            val gifUrl = previewVariants.optJSONObject("gif")
+                ?.optJSONObject("source")
+                ?.optString("url")
+                ?.replace("&amp;", "&")
+            if (!gifUrl.isNullOrBlank()) {
+                return listOf(buildItem(gifUrl, "gif"))
+            }
+        }
+
+        // 6. Direct image/gif/video in post url
+        if (destUrl.isNotBlank()) {
+            val lowerDest = destUrl.substringBefore('?').lowercase()
+            val directExt = listOf("mp4", "webm", "mov", "gif", "png", "webp", "jpeg", "jpg")
+                .firstOrNull { lowerDest.endsWith(".$it") }
+            if (directExt != null) {
+                return listOf(buildItem(destUrl, directExt, detectExtFromContentType = true))
+            }
         }
 
         return emptyList()
     }
 
+    private fun buildRedditAudioCandidates(videoFallbackUrl: String): List<String> {
+        val base = videoFallbackUrl.substringBefore('?').substringBeforeLast('/')
+        if (!base.contains("v.redd.it")) return emptyList()
+        val query = if (videoFallbackUrl.contains('?')) "?${videoFallbackUrl.substringAfter('?')}" else ""
+        return listOf(
+            "$base/DASH_AUDIO_128.mp4$query",
+            "$base/DASH_AUDIO_64.mp4$query",
+            "$base/DASH_audio.mp4$query",
+            "$base/audio$query",
+            "$base/DASH_AUDIO_128.mp4",
+            "$base/DASH_AUDIO_64.mp4",
+            "$base/DASH_audio.mp4"
+        ).distinct()
+    }
+
     private fun extractMediaFromHtml(html: String): List<MediaItem> {
         val unescaped = html.replace("&amp;", "&").replace("\\u002F", "/")
 
-        // 1. Direct v.redd.it MP4 video
+        // 1. Direct v.redd.it MP4 video (with audio muxing candidates)
         val vreddit = Regex("https?://v\\.redd\\.it/[A-Za-z0-9]+/DASH_[A-Za-z0-9_]+\\.mp4[^\"'\\s<]*")
             .find(unescaped)?.value
         if (!vreddit.isNullOrBlank()) {
-            return listOf(buildItem(vreddit, "mp4"))
+            return listOf(
+                buildItem(
+                    vreddit,
+                    "mp4",
+                    audioCandidateUrls = buildRedditAudioCandidates(vreddit)
+                )
+            )
         }
 
         // 2. OpenGraph video meta tag
         val ogVideo = Regex("<meta[^>]+property=[\"']og:video(?::secure_url)?[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
             .find(unescaped)?.groupValues?.get(1)
         if (!ogVideo.isNullOrBlank() && ogVideo.startsWith("http")) {
-            return listOf(buildItem(ogVideo, guessExt(ogVideo, "mp4")))
+            val audioUrls = if (ogVideo.contains("v.redd.it")) buildRedditAudioCandidates(ogVideo) else emptyList()
+            return listOf(
+                buildItem(
+                    ogVideo,
+                    guessExt(ogVideo, "mp4"),
+                    audioCandidateUrls = audioUrls
+                )
+            )
         }
 
-        // 3. All unique direct i.redd.it images/gifs (supports multi-image galleries)
+        // 3. All unique direct i.redd.it images/gifs/videos (supports multi-image galleries)
         val iredditMatches = Regex("https?://i\\.redd\\.it/[A-Za-z0-9_.-]+\\.(?:gif|mp4|jpg|jpeg|png|webp)", RegexOption.IGNORE_CASE)
             .findAll(unescaped)
             .map { it.value }
             .distinct()
             .toList()
         if (iredditMatches.isNotEmpty()) {
-            return iredditMatches.map { buildItem(it, guessExt(it, "jpg")) }
+            return iredditMatches.map { buildItem(it, guessExt(it, "jpg"), detectExtFromContentType = true) }
         }
 
         // 4. All unique OpenGraph image meta tags
@@ -298,7 +627,7 @@ object MediaDownloader {
             .distinct()
             .toList()
         if (ogImages.isNotEmpty()) {
-            return ogImages.map { buildItem(it, guessExt(it, "jpg")) }
+            return ogImages.map { buildItem(it, guessExt(it, "jpg"), detectExtFromContentType = true) }
         }
 
         return emptyList()
@@ -334,64 +663,224 @@ object MediaDownloader {
         return if (mp4Url.isNotBlank()) listOf(buildItem(mp4Url, "mp4")) else emptyList()
     }
 
-    private fun resolveYouTube(rawUrl: String): List<MediaItem> {
-        val videoId = extractYouTubeId(rawUrl)
-            ?: throw IllegalStateException("Не удалось найти ID видео YouTube в ссылке")
+    // -------------------------------------------------------------------------
+    // YouTube Community Posts (images, animated GIFs, carousels, attached video)
+    // -------------------------------------------------------------------------
 
-        val payload = JSONObject().apply {
-            put("videoId", videoId)
-            put(
-                "context",
-                JSONObject().put(
-                    "client",
-                    JSONObject().apply {
-                        put("clientName", "ANDROID")
-                        put("clientVersion", "19.09.37")
-                        put("androidSdkVersion", 30)
-                        put("hl", "en")
-                        put("gl", "US")
-                    }
-                )
-            )
+    private fun resolveYouTubeCommunity(rawUrl: String): List<MediaItem> {
+        val postId = Regex("/post/([A-Za-z0-9_-]+)").find(rawUrl)?.groupValues?.get(1)
+            ?: Regex("[?&]lb=([A-Za-z0-9_-]+)").find(rawUrl)?.groupValues?.get(1)
+        val fetchUrl = if (!postId.isNullOrBlank()) {
+            "https://www.youtube.com/post/$postId"
+        } else {
+            rawUrl.replace("m.youtube.com", "www.youtube.com")
         }
 
         val req = Request.Builder()
-            .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .header("User-Agent", "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip")
+            .url(fetchUrl)
+            .header("User-Agent", DESKTOP_USER_AGENT)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Cookie", YT_CONSENT_COOKIE)
             .build()
 
-        val body = client.newCall(req).execute().use { resp ->
+        val html = client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
-                throw IllegalStateException("YouTube вернул ошибку HTTP ${resp.code}")
+                throw IllegalStateException("YouTube вернул HTTP ${resp.code}")
             }
             resp.body?.string()
         } ?: throw IllegalStateException("Пустой ответ от YouTube")
 
-        val root = JSONObject(body)
-        val streamingData = root.optJSONObject("streamingData")
-            ?: throw IllegalStateException("YouTube не отдал поток (возможно ограничение 18+ или приватное видео)")
+        val dataMatch = Regex("var ytInitialData = (\\{.*?\\});</script>", RegexOption.DOT_MATCHES_ALL)
+            .find(html)
 
-        val formats = streamingData.optJSONArray("formats") ?: JSONArray()
-        var bestUrl: String? = null
-        var bestHeight = -1
+        if (dataMatch != null) {
+            val root = JSONObject(dataMatch.groupValues[1])
+            val foundImages = LinkedHashSet<String>()
+            var attachedVideoId: String? = null
 
-        for (i in 0 until formats.length()) {
-            val f = formats.optJSONObject(i) ?: continue
-            val url = f.optString("url")
-            val mime = f.optString("mimeType")
-            val height = f.optInt("height", 0)
-            if (url.isNotBlank() && mime.contains("video/mp4") && height >= bestHeight) {
-                bestHeight = height
-                bestUrl = url
+            fun collectFromJson(node: Any?) {
+                when (node) {
+                    is JSONObject -> {
+                        val backstageImg = node.optJSONObject("backstageImageRenderer")
+                        if (backstageImg != null) {
+                            bestThumbnailUrl(backstageImg.optJSONObject("image"))?.let {
+                                foundImages.add(upgradeGoogleImageUrl(it))
+                            }
+                        }
+
+                        val poll = node.optJSONObject("pollRenderer")
+                        if (poll != null) {
+                            val choices = poll.optJSONArray("choices")
+                            if (choices != null) {
+                                for (i in 0 until choices.length()) {
+                                    val choice = choices.optJSONObject(i) ?: continue
+                                    bestThumbnailUrl(choice.optJSONObject("image"))?.let {
+                                        foundImages.add(upgradeGoogleImageUrl(it))
+                                    }
+                                }
+                            }
+                        }
+
+                        if (attachedVideoId == null) {
+                            val backstagePost = node.optJSONObject("backstagePostRenderer")
+                            val vidId = backstagePost
+                                ?.optJSONObject("backstageAttachment")
+                                ?.optJSONObject("videoRenderer")
+                                ?.optString("videoId")
+                            if (!vidId.isNullOrBlank()) {
+                                attachedVideoId = vidId
+                            }
+                        }
+
+                        val keys = node.keys()
+                        while (keys.hasNext()) {
+                            collectFromJson(node.opt(keys.next()))
+                        }
+                    }
+                    is JSONArray -> {
+                        for (i in 0 until node.length()) {
+                            collectFromJson(node.opt(i))
+                        }
+                    }
+                }
+            }
+
+            collectFromJson(root)
+
+            if (foundImages.isNotEmpty()) {
+                return foundImages.map {
+                    buildItem(it, "jpg", detectExtFromContentType = true)
+                }
+            }
+
+            if (!attachedVideoId.isNullOrBlank()) {
+                return resolveYouTubeVideo("https://www.youtube.com/watch?v=$attachedVideoId")
             }
         }
 
-        if (bestUrl.isNullOrBlank()) {
-            throw IllegalStateException("Не найден прямой MP4 поток для этого видео YouTube")
+        // Fallback to og:image (ignore small channel avatars)
+        val ogImages = Regex("<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+            .findAll(html)
+            .map { it.groupValues[1].replace("&amp;", "&") }
+            .filter { it.contains("yt3.ggpht.com") || it.contains("yt3.googleusercontent.com") }
+            .filter { !it.contains("=s200-c-k-") && !it.contains("-no-rj") }
+            .map { upgradeGoogleImageUrl(it) }
+            .distinct()
+            .toList()
+
+        if (ogImages.isNotEmpty()) {
+            return ogImages.map { buildItem(it, "jpg", detectExtFromContentType = true) }
         }
 
-        return listOf(buildItem(bestUrl, "mp4"))
+        throw IllegalStateException("В этом посте сообщества YouTube не найдены картинки или GIF")
+    }
+
+    private fun bestThumbnailUrl(imageObj: JSONObject?): String? {
+        val thumbs = imageObj?.optJSONArray("thumbnails") ?: return null
+        var bestUrl: String? = null
+        var bestWidth = -1
+        for (i in 0 until thumbs.length()) {
+            val t = thumbs.optJSONObject(i) ?: continue
+            val u = t.optString("url")
+            val w = t.optInt("width", 0)
+            if (u.isNotBlank() && w >= bestWidth) {
+                bestWidth = w
+                bestUrl = u
+            }
+        }
+        return bestUrl
+    }
+
+    private fun upgradeGoogleImageUrl(url: String): String {
+        val clean = url.substringBefore('?')
+        return if (clean.contains("yt3.ggpht.com") || clean.contains("yt3.googleusercontent.com")) {
+            clean.replace(Regex("=[^/?#]+$"), "=s0")
+        } else {
+            url
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // YouTube Videos & Shorts (via NewPipeExtractor + MediaMuxer)
+    // -------------------------------------------------------------------------
+
+    private fun resolveYouTubeVideo(rawUrl: String): List<MediaItem> {
+        ensureNewPipeInit()
+
+        val videoId = extractYouTubeId(rawUrl)
+        val canonicalUrl = if (!videoId.isNullOrBlank()) {
+            "https://www.youtube.com/watch?v=$videoId"
+        } else {
+            rawUrl
+        }
+
+        val info = StreamInfo.getInfo(canonicalUrl)
+
+        // 1. Best adaptive H.264 (avc1) MP4 video (up to 1080p) + M4A audio -> muxed on device with sound
+        val videoOnlyCandidates = info.videoOnlyStreams
+            .filter { it.isUrl && it.content.isNotBlank() && it.format == MediaFormat.MPEG_4 }
+
+        val bestH264VideoOnly = videoOnlyCandidates
+            .filter { it.itagItem?.codec.orEmpty().startsWith("avc1", ignoreCase = true) }
+            .sortedWith(
+                compareByDescending<org.schabi.newpipe.extractor.stream.VideoStream> {
+                    val h = parseResolutionHeight(it.resolution, it.itagItem?.height ?: 0)
+                    if (h in 1..1080) 1 else 0
+                }.thenByDescending {
+                    parseResolutionHeight(it.resolution, it.itagItem?.height ?: 0)
+                }
+            )
+            .firstOrNull()
+
+        val bestAudio = info.audioStreams
+            .filter { it.isUrl && it.content.isNotBlank() && it.format == MediaFormat.M4A }
+            .maxByOrNull { it.averageBitrate }
+
+        if (bestH264VideoOnly != null && bestAudio != null) {
+            return listOf(
+                buildItem(
+                    bestH264VideoOnly.content,
+                    "mp4",
+                    audioCandidateUrls = listOf(bestAudio.content)
+                )
+            )
+        }
+
+        // 2. Fallback: progressive muxed MP4 stream (already has audio)
+        val bestMuxed = info.videoStreams
+            .filter { it.isUrl && it.content.isNotBlank() && it.format == MediaFormat.MPEG_4 }
+            .maxByOrNull { parseResolutionHeight(it.resolution, it.itagItem?.height ?: 0) }
+
+        if (bestMuxed != null) {
+            return listOf(buildItem(bestMuxed.content, "mp4"))
+        }
+
+        // 3. Fallback: any adaptive MP4 + M4A audio
+        val anyVideoOnly = videoOnlyCandidates
+            .maxByOrNull { parseResolutionHeight(it.resolution, it.itagItem?.height ?: 0) }
+
+        if (anyVideoOnly != null && bestAudio != null) {
+            return listOf(
+                buildItem(
+                    anyVideoOnly.content,
+                    "mp4",
+                    audioCandidateUrls = listOf(bestAudio.content)
+                )
+            )
+        }
+
+        // 4. Last resort: video-only MP4
+        if (anyVideoOnly != null) {
+            return listOf(buildItem(anyVideoOnly.content, "mp4"))
+        }
+
+        throw IllegalStateException("Не найден доступный MP4 поток для этого видео YouTube")
+    }
+
+    private fun parseResolutionHeight(resolution: String?, itagHeight: Int): Int {
+        if (itagHeight > 0) return itagHeight
+        if (resolution.isNullOrBlank()) return 0
+        return Regex("(\\d{3,4})p").find(resolution)?.groupValues?.get(1)?.toIntOrNull() ?: 0
     }
 
     private fun extractYouTubeId(rawUrl: String): String? {
@@ -406,13 +895,21 @@ object MediaDownloader {
         return null
     }
 
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+
     private fun fetchText(url: String, userAgent: String = USER_AGENT): String? {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", userAgent)
             .build()
-        return client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) null else resp.body?.string()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) null else resp.body?.string()
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -422,13 +919,36 @@ object MediaDownloader {
             .firstOrNull { path.endsWith(".$it") } ?: defaultExt
     }
 
-    private fun buildItem(url: String, ext: String): MediaItem {
+    private fun extFromMime(mime: String?): String? {
+        return when (mime) {
+            "image/gif" -> "gif"
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "image/jpeg", "image/jpg" -> "jpg"
+            "video/mp4" -> "mp4"
+            "video/webm" -> "webm"
+            "video/quicktime" -> "mov"
+            "audio/mp4", "audio/x-m4a" -> "m4a"
+            else -> null
+        }
+    }
+
+    private fun buildItem(
+        url: String,
+        ext: String,
+        audioCandidateUrls: List<String> = emptyList(),
+        headers: Map<String, String> = emptyMap(),
+        detectExtFromContentType: Boolean = false
+    ): MediaItem {
         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
             ?: when (ext) {
                 "mp4" -> "video/mp4"
+                "webm" -> "video/webm"
                 "gif" -> "image/gif"
+                "png" -> "image/png"
+                "webp" -> "image/webp"
                 else -> "image/jpeg"
             }
-        return MediaItem(url, ext, mime)
+        return MediaItem(url, ext, mime, audioCandidateUrls, headers, detectExtFromContentType)
     }
 }
