@@ -33,6 +33,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnCheckUpdate: Button
 
     private var availableRelease: ReleaseInfo? = null
+    private var downloadedApk: DownloadedApk? = null
     private var isUpdating = false
 
     private val notifPermLauncher = registerForActivityResult(
@@ -105,21 +106,41 @@ class MainActivity : AppCompatActivity() {
 
         btnCheckUpdate.setOnClickListener {
             if (isUpdating) return@setOnClickListener
+            val cached = AppUpdater.findDownloadedApk(this)
             val release = availableRelease
-            if (release != null) {
+
+            // If we have a downloaded APK matching (or newer than) the latest known release,
+            // open the installer immediately without re-downloading.
+            if (cached != null && (release == null || AppUpdater.compareVersions(cached.versionName, release.versionName) >= 0)) {
+                downloadedApk = cached
+                openInstaller(cached)
+            } else if (release != null) {
                 downloadAndInstall(release)
             } else {
                 checkForUpdates(silent = false)
             }
         }
 
+        refreshDownloadedApkUi()
         // Automatically check public GitHub releases on launch (no token required)
         checkForUpdates(silent = true)
     }
 
+    private fun refreshDownloadedApkUi() {
+        if (isUpdating) return
+        val cached = AppUpdater.findDownloadedApk(this)
+        downloadedApk = cached
+        val release = availableRelease
+        if (cached != null && (release == null || AppUpdater.compareVersions(cached.versionName, release.versionName) >= 0)) {
+            tvUpdateStatus.text = "Обновление v${cached.versionName} уже скачано"
+            btnCheckUpdate.text = "Установить v${cached.versionName}"
+        }
+    }
+
     private fun checkForUpdates(silent: Boolean) {
         if (isUpdating) return
-        if (!silent) {
+        val hasCached = AppUpdater.findDownloadedApk(this) != null
+        if (!silent && !hasCached) {
             tvUpdateStatus.text = "Проверяю обновления…"
         }
         btnCheckUpdate.isEnabled = false
@@ -131,22 +152,65 @@ class MainActivity : AppCompatActivity() {
             when (res) {
                 is UpdateCheckResult.UpdateAvailable -> {
                     availableRelease = res.release
-                    tvUpdateStatus.text = "Доступна новая версия: ${res.release.tagName}"
-                    btnCheckUpdate.text = "Скачать и установить ${res.release.tagName}"
+                    val cached = AppUpdater.findDownloadedApk(this@MainActivity)
+                    downloadedApk = cached
+                    if (cached != null && AppUpdater.compareVersions(cached.versionName, res.release.versionName) >= 0) {
+                        tvUpdateStatus.text = "Обновление v${cached.versionName} уже скачано"
+                        btnCheckUpdate.text = "Установить v${cached.versionName}"
+                    } else {
+                        tvUpdateStatus.text = "Доступна новая версия: ${res.release.tagName}"
+                        btnCheckUpdate.text = "Скачать и установить ${res.release.tagName}"
+                    }
                 }
                 is UpdateCheckResult.UpToDate -> {
                     availableRelease = null
+                    downloadedApk = null
+                    AppUpdater.clearDownloadedApks(this@MainActivity)
                     tvUpdateStatus.text = "Установлена последняя версия (v${res.currentVersion})"
                     btnCheckUpdate.text = "Проверить обновления"
                 }
                 is UpdateCheckResult.Error -> {
-                    availableRelease = null
-                    if (!silent) {
-                        tvUpdateStatus.text = res.message
+                    val cached = AppUpdater.findDownloadedApk(this@MainActivity)
+                    downloadedApk = cached
+                    if (cached != null) {
+                        tvUpdateStatus.text = "Обновление v${cached.versionName} уже скачано"
+                        btnCheckUpdate.text = "Установить v${cached.versionName}"
+                    } else {
+                        availableRelease = null
+                        if (!silent) {
+                            tvUpdateStatus.text = res.message
+                        }
+                        btnCheckUpdate.text = "Проверить обновления"
                     }
-                    btnCheckUpdate.text = "Проверить обновления"
                 }
             }
+        }
+    }
+
+    private fun openInstaller(apk: DownloadedApk) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
+            Toast.makeText(
+                this,
+                "Разрешите установку из неизвестных источников для QuickDrop",
+                Toast.LENGTH_LONG
+            ).show()
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName")
+                )
+            )
+            return
+        }
+        try {
+            tvUpdateStatus.text = "Открываю установщик v${apk.versionName}…"
+            btnCheckUpdate.text = "Установить v${apk.versionName}"
+            AppUpdater.installApk(this, apk.file)
+        } catch (e: Exception) {
+            tvUpdateStatus.text = "Не удалось открыть установщик: ${e.message ?: "ошибка"}"
+            btnCheckUpdate.text = "Установить v${apk.versionName}"
         }
     }
 
@@ -184,19 +248,22 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-                tvUpdateStatus.text = "Открываю установщик…"
-                AppUpdater.installApk(this@MainActivity, apkFile)
+                val savedApk = DownloadedApk(apkFile, release.versionName)
+                downloadedApk = savedApk
+                isUpdating = false
+                btnCheckUpdate.isEnabled = true
+                progressUpdate.visibility = View.GONE
+                openInstaller(savedApk)
             } catch (e: Exception) {
+                isUpdating = false
+                btnCheckUpdate.isEnabled = true
+                progressUpdate.visibility = View.GONE
                 tvUpdateStatus.text = "Ошибка загрузки: ${e.message ?: "неизвестно"}"
                 Toast.makeText(
                     this@MainActivity,
                     "Не удалось скачать обновление",
                     Toast.LENGTH_LONG
                 ).show()
-            } finally {
-                isUpdating = false
-                btnCheckUpdate.isEnabled = true
-                progressUpdate.visibility = View.GONE
             }
         }
     }
@@ -214,6 +281,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             "Запустить иконку поверх экрана"
         }
+        refreshDownloadedApkUi()
     }
 
     override fun onDestroy() {

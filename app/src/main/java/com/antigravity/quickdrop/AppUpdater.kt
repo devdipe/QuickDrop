@@ -16,6 +16,11 @@ data class ReleaseInfo(
     val sizeBytes: Long = 0L
 )
 
+data class DownloadedApk(
+    val file: File,
+    val versionName: String
+)
+
 sealed class UpdateCheckResult {
     data class UpdateAvailable(val release: ReleaseInfo) : UpdateCheckResult()
     data class UpToDate(val currentVersion: String) : UpdateCheckResult()
@@ -131,6 +136,37 @@ object AppUpdater {
         }
     }
 
+    fun findDownloadedApk(context: Context): DownloadedApk? {
+        val updatesDir = File(context.cacheDir, "updates")
+        if (!updatesDir.exists()) return null
+
+        val files = updatesDir.listFiles() ?: return null
+        val versionRegex = Regex("^QuickDrop-(.+)\\.apk$")
+        var best: DownloadedApk? = null
+
+        for (file in files) {
+            if (!file.isFile) continue
+            // Clean up leftover partial downloads older than current check only if empty
+            if (file.name.endsWith(".part")) continue
+            val match = versionRegex.find(file.name) ?: continue
+            val ver = match.groupValues[1]
+            if (file.length() <= 1024L || compareVersions(ver, BuildConfig.VERSION_NAME) <= 0) {
+                file.delete()
+                continue
+            }
+            if (best == null || compareVersions(ver, best.versionName) > 0) {
+                best = DownloadedApk(file, ver)
+            }
+        }
+        return best
+    }
+
+    fun clearDownloadedApks(context: Context) {
+        val updatesDir = File(context.cacheDir, "updates")
+        if (!updatesDir.exists()) return
+        updatesDir.listFiles()?.forEach { it.delete() }
+    }
+
     fun downloadApk(
         context: Context,
         release: ReleaseInfo,
@@ -139,21 +175,32 @@ object AppUpdater {
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
         updatesDir.listFiles()?.forEach { it.delete() }
         val target = File(updatesDir, "QuickDrop-${release.versionName}.apk")
+        val partFile = File(updatesDir, "QuickDrop-${release.versionName}.apk.part")
 
         val req = Request.Builder()
             .url(release.downloadUrl)
             .header("User-Agent", "QuickDrop/${BuildConfig.VERSION_NAME}")
             .build()
 
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("Не удалось скачать APK (HTTP ${resp.code})")
+        try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException("Не удалось скачать APK (HTTP ${resp.code})")
+                }
+                val body = resp.body ?: throw IllegalStateException("Пустой APK")
+                val total = body.contentLength().takeIf { it > 0 } ?: release.sizeBytes
+                saveWithProgress(body.byteStream(), partFile, total, onProgress)
             }
-            val body = resp.body ?: throw IllegalStateException("Пустой APK")
-            val total = body.contentLength().takeIf { it > 0 } ?: release.sizeBytes
-            saveWithProgress(body.byteStream(), target, total, onProgress)
+            if (!partFile.renameTo(target)) {
+                partFile.copyTo(target, overwrite = true)
+                partFile.delete()
+            }
+            return target
+        } catch (e: Exception) {
+            partFile.delete()
+            target.delete()
+            throw e
         }
-        return target
     }
 
     fun installApk(context: Context, apkFile: File) {
