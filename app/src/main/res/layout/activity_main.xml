@@ -15,19 +15,20 @@
         <ImageView
             android:layout_width="76dp"
             android:layout_height="76dp"
-            android:layout_marginTop="24dp"
+            android:layout_marginTop="16dp"
             android:background="@drawable/bg_bubble_dock"
             android:contentDescription="@string/app_name"
             android:padding="18dp"
             android:src="@drawable/ic_bubble_main" />
 
         <TextView
+            android:id="@+id/tvAppTitle"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="QuickDrop v1.1.0"
+            android:layout_marginTop="14dp"
+            android:text="QuickDrop"
             android:textColor="#FFFFFF"
-            android:textSize="28sp"
+            android:textSize="26sp"
             android:textStyle="bold" />
 
         <TextView
@@ -37,12 +38,12 @@
             android:gravity="center"
             android:text="Фото, GIF и видео с Reddit, X, YouTube (видео, Shorts, сообщество) и TikTok поверх экрана"
             android:textColor="#A1A1AA"
-            android:textSize="14sp" />
+            android:textSize="13sp" />
 
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="28dp"
+            android:layout_marginTop="22dp"
             android:backgroundTint="#18181B">
 
             <LinearLayout
@@ -79,15 +80,84 @@
         <Button
             android:id="@+id/btnToggleOverlay"
             android:layout_width="match_parent"
-            android:layout_height="56dp"
-            android:layout_marginTop="24dp"
+            android:layout_height="54dp"
+            android:layout_marginTop="18dp"
             android:text="Запустить иконку поверх экрана"
-            android:textSize="16sp" />
+            android:textSize="15sp" />
+
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:backgroundTint="#18181B">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Обновления с GitHub"
+                    android:textColor="#F4F4F5"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvUpdateStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="Автообновление готово к проверке"
+                    android:textColor="#A1A1AA"
+                    android:textSize="13sp" />
+
+                <ProgressBar
+                    android:id="@+id/progressUpdate"
+                    style="?android:attr/progressBarStyleHorizontal"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:max="100"
+                    android:progress="0"
+                    android:visibility="gone" />
+
+                <Button
+                    android:id="@+id/btnCheckUpdate"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="Проверить обновления" />
+
+                <EditText
+                    android:id="@+id/etGitHubToken"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:hint="GitHub-токен (для приватного репо)"
+                    android:inputType="textPassword"
+                    android:maxLines="1"
+                    android:textColor="#E4E4E7"
+                    android:textColorHint="#71717A"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/btnSaveToken"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="Сохранить токен" />
+
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="18dp"
+            android:layout_marginTop="16dp"
+            android:layout_marginBottom="16dp"
             android:gravity="center"
             android:text="Кружок можно зафиксировать в любом месте экрана. Уведи к краю — он свернётся в маленькую стрелочку. Потяни вниз на крестик — уберётся с экрана."
             android:textColor="#71717A"

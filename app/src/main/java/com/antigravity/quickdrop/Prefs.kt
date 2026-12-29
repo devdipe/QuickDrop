@@ -19,6 +19,7 @@ object Prefs {
     private const val KEY_BUBBLE_Y = "bubble_y"
     private const val KEY_BUBBLE_COLLAPSED = "bubble_collapsed"
     private const val KEY_BUBBLE_DOCKED_RIGHT = "bubble_docked_right"
+    private const val KEY_GITHUB_TOKEN = "github_token"
 
     fun getSaveUri(context: Context): Uri? {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -66,6 +67,20 @@ object Prefs {
             .putInt(KEY_BUBBLE_Y, state.y)
             .putBoolean(KEY_BUBBLE_COLLAPSED, state.collapsed)
             .putBoolean(KEY_BUBBLE_DOCKED_RIGHT, state.dockedRight)
+            .apply()
+    }
+
+    fun getGitHubToken(context: Context): String {
+        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_GITHUB_TOKEN, "")
+            .orEmpty()
+            .trim()
+    }
+
+    fun setGitHubToken(context: Context, token: String) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_GITHUB_TOKEN, token.trim())
             .apply()
     }
 }
