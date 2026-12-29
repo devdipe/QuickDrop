@@ -148,9 +148,16 @@ class OverlayService : Service() {
     }
 
     private fun enqueueDownload(url: String) {
-        val folderUri = Prefs.getSaveUri(this)
+        val rawUri = Prefs.getSaveUri(this)
+        val folderUri = Prefs.getUsableSaveUri(this)
         if (folderUri == null) {
             Prefs.setPendingUrl(this, url)
+            val msg = if (rawUri != null) {
+                "Подтвердите доступ к папке сохранения"
+            } else {
+                "Выберите папку для сохранения"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             val intent = Intent(this, FolderPickerActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -177,9 +184,18 @@ class OverlayService : Service() {
     private fun startQueueWorker() {
         scope.launch {
             for (url in downloadQueue) {
-                val folderUri = Prefs.getSaveUri(this@OverlayService)
+                val folderUri = Prefs.getUsableSaveUri(this@OverlayService)
                 if (folderUri == null) {
-                    pendingCount.decrementAndGet()
+                    val left = pendingCount.decrementAndGet().coerceAtLeast(0)
+                    Prefs.setPendingUrl(this@OverlayService, url)
+                    withContext(Dispatchers.Main) {
+                        if (left == 0) {
+                            finishBatch(lastMessage = "Подтвердите доступ к папке сохранения", isError = true)
+                        }
+                        startActivity(Intent(this@OverlayService, FolderPickerActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        })
+                    }
                     continue
                 }
 
@@ -224,6 +240,19 @@ class OverlayService : Service() {
                                 Toast.makeText(this@OverlayService, msg, Toast.LENGTH_SHORT).show()
                                 updateProgressNotification(0, "Следующая ссылка…", left - 1, force = true)
                             }
+                        }
+                    }
+                    is DownloadResult.FolderAccessLost -> {
+                        batchFailed.incrementAndGet()
+                        Prefs.setPendingUrl(this@OverlayService, url)
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(this@OverlayService, result.message, Toast.LENGTH_LONG).show()
+                            if (left == 0) {
+                                finishBatch(lastMessage = result.message, isError = true)
+                            }
+                            startActivity(Intent(this@OverlayService, FolderPickerActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            })
                         }
                     }
                     is DownloadResult.Error -> {

@@ -2,6 +2,7 @@ package com.antigravity.quickdrop
 
 import android.content.Context
 import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
 
 data class BubbleState(
     val x: Int,
@@ -30,7 +31,41 @@ object Prefs {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_SAVE_URI, uri.toString())
-            .apply()
+            .commit()
+    }
+
+    fun hasPersistedWritePermission(context: Context, uri: Uri): Boolean {
+        return try {
+            context.contentResolver.persistedUriPermissions.any { perm ->
+                perm.uri == uri && perm.isWritePermission
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun hasUsableSaveAccess(context: Context, uri: Uri): Boolean {
+        if (hasPersistedWritePermission(context, uri)) {
+            return true
+        }
+        return try {
+            DocumentFile.fromTreeUri(context, uri)?.canWrite() == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun getUsableSaveUri(context: Context): Uri? {
+        val uri = getSaveUri(context) ?: return null
+        return if (hasUsableSaveAccess(context, uri)) uri else null
+    }
+
+    fun formatFolderLabel(uri: Uri): String {
+        val raw = uri.lastPathSegment.orEmpty()
+        return Uri.decode(raw)
+            .removePrefix("primary:")
+            .replace(':', '/')
+            .ifBlank { uri.toString() }
     }
 
     fun setPendingUrl(context: Context, url: String?) {

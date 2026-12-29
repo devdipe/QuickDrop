@@ -34,6 +34,7 @@ sealed class DownloadResult {
         val firstFileName: String,
         val qualityLabel: String = ""
     ) : DownloadResult()
+    data class FolderAccessLost(val message: String) : DownloadResult()
     data class Error(val message: String) : DownloadResult()
 }
 
@@ -75,7 +76,16 @@ object MediaDownloader {
         onProgress: (percent: Int, statusText: String) -> Unit = { _, _ -> }
     ): DownloadResult {
         val tree = DocumentFile.fromTreeUri(context, folderUri)
-            ?: return DownloadResult.Error("Не удалось открыть выбранную папку")
+            ?: return DownloadResult.FolderAccessLost("Не удалось открыть папку — подтвердите доступ")
+
+        val canWrite = try {
+            tree.canWrite()
+        } catch (_: SecurityException) {
+            false
+        }
+        if (!canWrite) {
+            return DownloadResult.FolderAccessLost("Доступ к папке сброшен — подтвердите выбор папки")
+        }
 
         onProgress(-1, "Поиск медиа…")
 
@@ -146,6 +156,8 @@ object MediaDownloader {
                     }
                     savedCount++
                 }
+            } catch (e: SecurityException) {
+                return DownloadResult.FolderAccessLost("Нет доступа к папке — подтвердите выбор папки")
             } catch (e: Exception) {
                 lastError = e.message
             }
@@ -186,7 +198,8 @@ object MediaDownloader {
                 item.mimeType
             }
             val fileName = "$baseName.$finalExt"
-            val doc = tree.createFile(finalMime, fileName) ?: return null
+            val doc = tree.createFile(finalMime, fileName)
+                ?: throw SecurityException("Нет доступа к выбранной папке")
             val totalBytes = body.contentLength()
             context.contentResolver.openOutputStream(doc.uri)?.use { out ->
                 copyStreamWithProgress(body.byteStream(), out, totalBytes) { pct ->
@@ -241,7 +254,8 @@ object MediaDownloader {
 
             onProgress(97, "Сохранение…")
             val fileName = "$baseName.mp4"
-            val doc = tree.createFile("video/mp4", fileName) ?: return null
+            val doc = tree.createFile("video/mp4", fileName)
+                ?: throw SecurityException("Нет доступа к выбранной папке")
             val saveTotal = fileToSave.length()
             context.contentResolver.openOutputStream(doc.uri)?.use { out ->
                 fileToSave.inputStream().use { input ->

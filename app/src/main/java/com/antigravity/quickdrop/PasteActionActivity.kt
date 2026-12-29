@@ -61,10 +61,16 @@ class PasteActionActivity : AppCompatActivity() {
             return
         }
 
-        val saveUri = Prefs.getSaveUri(this)
-        if (saveUri == null) {
+        val rawUri = Prefs.getSaveUri(this)
+        val usableUri = Prefs.getUsableSaveUri(this)
+        if (usableUri == null) {
             Prefs.setPendingUrl(this, url)
-            Toast.makeText(this, "Выберите папку для сохранения", Toast.LENGTH_SHORT).show()
+            val msg = if (rawUri != null) {
+                "Подтвердите доступ к папке сохранения"
+            } else {
+                "Выберите папку для сохранения"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             startActivity(Intent(this, FolderPickerActivity::class.java))
             finish()
             return

@@ -271,10 +271,10 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         val uri = Prefs.getSaveUri(this)
-        tvFolderStatus.text = if (uri != null) {
-            "Папка сохранения выбрана ✓"
-        } else {
-            "Папка сохранения: не выбрана (спросим при первой вставке)"
+        tvFolderStatus.text = when {
+            uri == null -> "Папка сохранения: не выбрана (спросим при первой вставке)"
+            Prefs.hasUsableSaveAccess(this, uri) -> "Папка: ${Prefs.formatFolderLabel(uri)} ✓"
+            else -> "Доступ к папке «${Prefs.formatFolderLabel(uri)}» сброшен — нажмите «Выбрать папку сохранения»"
         }
         btnToggleOverlay.text = if (OverlayService.isRunning) {
             "Остановить иконку поверх экрана"

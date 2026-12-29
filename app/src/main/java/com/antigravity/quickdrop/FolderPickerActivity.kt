@@ -1,6 +1,7 @@
 package com.antigravity.quickdrop
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -10,19 +11,59 @@ import androidx.appcompat.app.AppCompatActivity
 
 class FolderPickerActivity : AppCompatActivity() {
 
-    private val openTreeLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            try {
-                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                contentResolver.takePersistableUriPermission(uri, flags)
-            } catch (_: SecurityException) {
-                // Some providers may not support persistable flags
+    private val persistableTreeContract = object : ActivityResultContracts.OpenDocumentTree() {
+        override fun createIntent(context: Context, input: Uri?): Intent {
+            return super.createIntent(context, input).apply {
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                )
             }
+        }
+    }
+
+    private val openTreeLauncher = registerForActivityResult(persistableTreeContract) { uri: Uri? ->
+        if (uri != null) {
+            val previousUri = Prefs.getSaveUri(this)
+            val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+
+            var persisted = false
+            try {
+                contentResolver.takePersistableUriPermission(uri, rwFlags)
+                persisted = Prefs.hasPersistedWritePermission(this, uri)
+            } catch (_: SecurityException) {
+                try {
+                    contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                    persisted = Prefs.hasPersistedWritePermission(this, uri)
+                } catch (_: SecurityException) {
+                    persisted = false
+                }
+            }
+
+            // Release old grant only when switching to a different folder
+            if (previousUri != null && previousUri != uri) {
+                try {
+                    contentResolver.releasePersistableUriPermission(previousUri, rwFlags)
+                } catch (_: Exception) {
+                }
+            }
+
             Prefs.setSaveUri(this, uri)
-            Toast.makeText(this, "Папка сохранения обновлена", Toast.LENGTH_SHORT).show()
+
+            val label = Prefs.formatFolderLabel(uri)
+            val msg = if (persisted) {
+                "Папка сохранения: $label"
+            } else {
+                "Папка выбрана ($label), но система может сбросить доступ — выберите через системный проводник"
+            }
+            Toast.makeText(
+                this,
+                msg,
+                if (persisted) Toast.LENGTH_SHORT else Toast.LENGTH_LONG
+            ).show()
 
             val pending = Prefs.consumePendingUrl(this)
             if (!pending.isNullOrBlank()) {
