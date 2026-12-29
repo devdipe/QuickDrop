@@ -338,8 +338,8 @@ object MediaDownloader {
             return resolveRedgifs(rawUrl)
         }
 
-        // X / Twitter via FxTwitter public API
-        if (lower.contains("x.com/") || lower.contains("twitter.com/")) {
+        // X / Twitter (including fxtwitter, vxtwitter, fixupx, and t.co short links)
+        if (isXUrl(lower)) {
             return resolveX(rawUrl)
         }
 
@@ -366,6 +366,15 @@ object MediaDownloader {
         return emptyList()
     }
 
+    private fun isXUrl(lower: String): Boolean {
+        return lower.contains("x.com/") ||
+            lower.contains("twitter.com/") ||
+            lower.contains("fxtwitter.com/") ||
+            lower.contains("vxtwitter.com/") ||
+            lower.contains("fixupx.com/") ||
+            lower.contains("t.co/")
+    }
+
     private fun isYouTubeCommunityUrl(rawUrl: String): Boolean {
         val lower = rawUrl.lowercase()
         if (!lower.contains("youtube.com/")) return false
@@ -373,35 +382,211 @@ object MediaDownloader {
     }
 
     // -------------------------------------------------------------------------
-    // X / Twitter
+    // X / Twitter (FxTwitter v2 API + v1 fallback + quote tweets + facets + HTML)
     // -------------------------------------------------------------------------
 
-    private fun resolveX(rawUrl: String): List<MediaItem> {
-        val match = Regex("https?://(?:www\\.|mobile\\.)?(?:x|twitter)\\.com/([^/]+)/status/(\\d+)")
-            .find(rawUrl) ?: return emptyList()
-        val user = match.groupValues[1]
-        val id = match.groupValues[2]
-        val apiUrl = "https://api.fxtwitter.com/$user/status/$id"
+    private fun resolveX(rawUrl: String, depth: Int = 0): List<MediaItem> {
+        if (depth > 2) return emptyList()
 
-        val jsonStr = fetchText(apiUrl) ?: return emptyList()
-        val root = JSONObject(jsonStr)
-        val tweet = root.optJSONObject("tweet") ?: return emptyList()
-        val media = tweet.optJSONObject("media") ?: return emptyList()
-        val all = media.optJSONArray("all") ?: return emptyList()
-
-        val result = mutableListOf<MediaItem>()
-        for (i in 0 until all.length()) {
-            val m = all.optJSONObject(i) ?: continue
-            val type = m.optString("type")
-            val mediaUrl = m.optString("url")
-            if (mediaUrl.isBlank()) continue
-            val ext = when (type) {
-                "video", "gif" -> "mp4"
-                else -> guessExt(mediaUrl, "jpg")
-            }
-            result.add(buildItem(mediaUrl, ext, detectExtFromContentType = type != "video" && type != "gif"))
+        // Resolve t.co short links first
+        var targetUrl = rawUrl
+        if (rawUrl.lowercase().contains("t.co/")) {
+            targetUrl = followRedirectUrl(rawUrl) ?: rawUrl
         }
-        return result
+
+        val match = Regex("https?://(?:www\\.|mobile\\.)?(?:x|twitter|fxtwitter|vxtwitter|fixupx)\\.com/(?:i/web|([^/]+))/status/(\\d+)", RegexOption.IGNORE_CASE)
+            .find(targetUrl) ?: return emptyList()
+        val user = match.groupValues[1].ifBlank { "i" }
+        val id = match.groupValues[2]
+
+        // 1. Primary: FxTwitter API v2 (/2/status/<id>) — works reliably on NSFW, /video/1, and quotes
+        val v2Json = fetchText("https://api.fxtwitter.com/2/status/$id", "QuickDrop/${BuildConfig.VERSION_NAME}")
+        if (!v2Json.isNullOrBlank()) {
+            try {
+                val root = JSONObject(v2Json)
+                val status = root.optJSONObject("status") ?: root.optJSONObject("tweet")
+                if (status != null) {
+                    val items = extractXMediaFromStatus(status, depth)
+                    if (items.isNotEmpty()) return items
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // 2. Fallback: FxTwitter API v1 (/<user>/status/<id>)
+        val v1Json = fetchText("https://api.fxtwitter.com/$user/status/$id", "QuickDrop/${BuildConfig.VERSION_NAME}")
+        if (!v1Json.isNullOrBlank()) {
+            try {
+                val root = JSONObject(v1Json)
+                val tweet = root.optJSONObject("tweet") ?: root.optJSONObject("status")
+                if (tweet != null) {
+                    val items = extractXMediaFromStatus(tweet, depth)
+                    if (items.isNotEmpty()) return items
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // 3. Fallback: FxTwitter HTML embed page (Discordbot UA)
+        val html = fetchText("https://fxtwitter.com/$user/status/$id", "Discordbot/2.0")
+        if (!html.isNullOrBlank()) {
+            val extracted = extractXMediaFromHtml(html)
+            if (extracted.isNotEmpty()) return extracted
+        }
+
+        return emptyList()
+    }
+
+    private fun extractXMediaFromStatus(status: JSONObject, depth: Int): List<MediaItem> {
+        val result = mutableListOf<MediaItem>()
+
+        // 1. Direct media attached to this post
+        val media = status.optJSONObject("media")
+        if (media != null) {
+            val all = media.optJSONArray("all")
+            if (all != null && all.length() > 0) {
+                for (i in 0 until all.length()) {
+                    val m = all.optJSONObject(i) ?: continue
+                    parseXMediaObject(m)?.let { result.add(it) }
+                }
+                if (result.isNotEmpty()) return result
+            }
+
+            val videos = media.optJSONArray("videos")
+            if (videos != null) {
+                for (i in 0 until videos.length()) {
+                    val m = videos.optJSONObject(i) ?: continue
+                    parseXMediaObject(m)?.let { result.add(it) }
+                }
+            }
+            val photos = media.optJSONArray("photos")
+            if (photos != null) {
+                for (i in 0 until photos.length()) {
+                    val m = photos.optJSONObject(i) ?: continue
+                    parseXMediaObject(m)?.let { result.add(it) }
+                }
+            }
+            if (result.isNotEmpty()) return result
+        }
+
+        // 2. Quoted/attached post (when outer post has no media of its own)
+        if (depth < 2) {
+            val quote = status.optJSONObject("quote")
+            if (quote != null) {
+                val quotedItems = extractXMediaFromStatus(quote, depth + 1)
+                if (quotedItems.isNotEmpty()) return quotedItems
+            }
+
+            // 3. Embedded X status links inside raw_text.facets (e.g. reposted/attached video links)
+            val facets = status.optJSONObject("raw_text")?.optJSONArray("facets")
+            if (facets != null) {
+                val seenIds = mutableSetOf(status.optString("id"))
+                for (i in 0 until facets.length()) {
+                    val facet = facets.optJSONObject(i) ?: continue
+                    val candidateUrl = facet.optString("replacement")
+                        .ifBlank { facet.optString("expanded_url") }
+                        .ifBlank { facet.optString("original") }
+                    if (candidateUrl.isBlank()) continue
+                    if (candidateUrl.contains("/status/")) {
+                        val refId = Regex("/status/(\\d+)").find(candidateUrl)?.groupValues?.get(1)
+                        if (!refId.isNullOrBlank() && seenIds.add(refId)) {
+                            val nested = resolveX(candidateUrl, depth + 1)
+                            if (nested.isNotEmpty()) return nested
+                        }
+                    } else if (candidateUrl.contains("redgifs.com/", ignoreCase = true)) {
+                        val rg = resolveRedgifs(candidateUrl)
+                        if (rg.isNotEmpty()) return rg
+                    }
+                }
+            }
+        }
+
+        return emptyList()
+    }
+
+    private fun parseXMediaObject(m: JSONObject): MediaItem? {
+        val type = m.optString("type")
+        val isVideo = type == "video" || type == "gif"
+        var bestUrl = m.optString("url")
+        var width = m.optInt("width", 0)
+        var height = m.optInt("height", 0)
+
+        if (isVideo) {
+            val formats = m.optJSONArray("formats")
+            var bestBitrate = -1L
+            if (formats != null) {
+                for (i in 0 until formats.length()) {
+                    val f = formats.optJSONObject(i) ?: continue
+                    val container = f.optString("container")
+                    val fUrl = f.optString("url")
+                    if (container.equals("mp4", ignoreCase = true) && fUrl.isNotBlank()) {
+                        val bitrate = f.optLong("bitrate", 0L)
+                        if (bitrate >= bestBitrate) {
+                            bestBitrate = bitrate
+                            bestUrl = fUrl
+                        }
+                    }
+                }
+            }
+        }
+
+        if (bestUrl.isBlank()) return null
+
+        val ext = if (isVideo) "mp4" else guessExt(bestUrl, "jpg")
+        val qualityLabel = if (isVideo && width > 0 && height > 0) {
+            "${minOf(width, height)}p"
+        } else {
+            ""
+        }
+        return buildItem(
+            url = bestUrl,
+            ext = ext,
+            detectExtFromContentType = !isVideo,
+            qualityLabel = qualityLabel
+        )
+    }
+
+    private fun extractXMediaFromHtml(html: String): List<MediaItem> {
+        val unescaped = html.replace("&amp;", "&")
+        val videoMatches = Regex("https?://video\\.twimg\\.com/[^\"'\\s<]+\\.mp4[^\"'\\s<]*", RegexOption.IGNORE_CASE)
+            .findAll(unescaped)
+            .map { it.value }
+            .distinct()
+            .toList()
+        if (videoMatches.isNotEmpty()) {
+            return listOf(buildItem(videoMatches.first(), "mp4"))
+        }
+
+        val ogVideo = Regex("<meta[^>]+property=[\"'](?:og:video(?::secure_url)?|twitter:player:stream)[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+            .find(unescaped)?.groupValues?.get(1)
+        if (!ogVideo.isNullOrBlank() && ogVideo.startsWith("http")) {
+            return listOf(buildItem(ogVideo, guessExt(ogVideo, "mp4")))
+        }
+
+        val pbsImages = Regex("https?://pbs\\.twimg\\.com/media/[^\"'\\s<]+", RegexOption.IGNORE_CASE)
+            .findAll(unescaped)
+            .map { it.value }
+            .distinct()
+            .toList()
+        if (pbsImages.isNotEmpty()) {
+            return pbsImages.map { buildItem(it, guessExt(it, "jpg"), detectExtFromContentType = true) }
+        }
+
+        return emptyList()
+    }
+
+    private fun followRedirectUrl(url: String): String? {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                resp.request.url.toString()
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     // -------------------------------------------------------------------------

@@ -4,19 +4,41 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 
 class PasteActionActivity : AppCompatActivity() {
 
     private var handled = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val fallbackRunnable = Runnable {
+        if (!handled && !isFinishing) {
+            handled = true
+            readClipboardAndProceed()
+        }
+    }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && !handled) {
             handled = true
+            mainHandler.removeCallbacks(fallbackRunnable)
             readClipboardAndProceed()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!handled) {
+            mainHandler.postDelayed(fallbackRunnable, 180L)
+        }
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(fallbackRunnable)
+        super.onDestroy()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -59,6 +81,6 @@ class PasteActionActivity : AppCompatActivity() {
     private fun extractFirstUrl(text: String?): String? {
         if (text.isNullOrBlank()) return null
         val regex = Regex("https?://\\S+")
-        return regex.find(text)?.value?.trimEnd('.', ',', ')', ']', '>')
+        return regex.find(text)?.value?.trimEnd('.', ',', ')', ']', '>', '"', '\'')
     }
 }
