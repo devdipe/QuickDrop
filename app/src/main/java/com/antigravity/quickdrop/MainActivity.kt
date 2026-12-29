@@ -9,7 +9,6 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.View
 import android.widget.Button
-import android.widget.EditText
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
@@ -32,7 +31,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvUpdateStatus: TextView
     private lateinit var progressUpdate: ProgressBar
     private lateinit var btnCheckUpdate: Button
-    private lateinit var etGitHubToken: EditText
 
     private var availableRelease: ReleaseInfo? = null
     private var isUpdating = false
@@ -55,13 +53,6 @@ class MainActivity : AppCompatActivity() {
         tvUpdateStatus = findViewById(R.id.tvUpdateStatus)
         progressUpdate = findViewById(R.id.progressUpdate)
         btnCheckUpdate = findViewById(R.id.btnCheckUpdate)
-        etGitHubToken = findViewById(R.id.etGitHubToken)
-        val btnSaveToken = findViewById<Button>(R.id.btnSaveToken)
-
-        val savedToken = Prefs.getGitHubToken(this)
-        if (savedToken.isNotBlank()) {
-            etGitHubToken.setText(savedToken)
-        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -112,18 +103,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        btnSaveToken.setOnClickListener {
-            val token = etGitHubToken.text?.toString().orEmpty().trim()
-            Prefs.setGitHubToken(this, token)
-            Toast.makeText(
-                this,
-                if (token.isNotBlank()) "Токен сохранён" else "Токен очищен",
-                Toast.LENGTH_SHORT
-            ).show()
-            availableRelease = null
-            checkForUpdates(silent = false)
-        }
-
         btnCheckUpdate.setOnClickListener {
             if (isUpdating) return@setOnClickListener
             val release = availableRelease
@@ -134,20 +113,19 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        if (savedToken.isNotBlank()) {
-            checkForUpdates(silent = true)
-        }
+        // Automatically check public GitHub releases on launch (no token required)
+        checkForUpdates(silent = true)
     }
 
     private fun checkForUpdates(silent: Boolean) {
         if (isUpdating) return
         if (!silent) {
-            tvUpdateStatus.text = "Проверяю релизы на GitHub…"
+            tvUpdateStatus.text = "Проверяю обновления…"
         }
         btnCheckUpdate.isEnabled = false
         uiScope.launch {
             val res = withContext(Dispatchers.IO) {
-                AppUpdater.checkLatest(this@MainActivity)
+                AppUpdater.checkLatest()
             }
             btnCheckUpdate.isEnabled = true
             when (res) {

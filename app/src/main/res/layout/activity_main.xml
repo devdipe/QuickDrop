@@ -100,7 +100,7 @@
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Обновления с GitHub"
+                    android:text="Обновления"
                     android:textColor="#F4F4F5"
                     android:textSize="15sp"
                     android:textStyle="bold" />
@@ -110,7 +110,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="Автообновление готово к проверке"
+                    android:text="Проверка обновлений при запуске"
                     android:textColor="#A1A1AA"
                     android:textSize="13sp" />
 
@@ -130,25 +130,6 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
                     android:text="Проверить обновления" />
-
-                <EditText
-                    android:id="@+id/etGitHubToken"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:hint="GitHub-токен (для приватного репо)"
-                    android:inputType="textPassword"
-                    android:maxLines="1"
-                    android:textColor="#E4E4E7"
-                    android:textColorHint="#71717A"
-                    android:textSize="13sp" />
-
-                <Button
-                    android:id="@+id/btnSaveToken"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:text="Сохранить токен" />
 
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>

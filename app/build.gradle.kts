@@ -11,8 +11,8 @@ android {
         applicationId = "com.antigravity.quickdrop"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "1.2.0"
+        versionCode = 1
+        versionName = "1.0.0"
     }
 
     buildFeatures {
