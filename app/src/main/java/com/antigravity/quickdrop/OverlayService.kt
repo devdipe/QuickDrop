@@ -17,17 +17,23 @@ import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -41,7 +47,9 @@ class OverlayService : Service() {
 
         private const val CHANNEL_OVERLAY = "quickdrop_overlay"
         private const val CHANNEL_DOWNLOAD = "quickdrop_downloads"
-        private const val NOTIF_ID = 1001
+        private const val NOTIF_OVERLAY_ID = 1001
+        private const val NOTIF_PROGRESS_ID = 1002
+        private const val NOTIF_DONE_ID = 1003
 
         @Volatile
         var isRunning: Boolean = false
@@ -51,13 +59,35 @@ class OverlayService : Service() {
     private enum class Mode { COLLAPSED, BUBBLE, PANEL }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val downloadQueue = Channel<String>(Channel.UNLIMITED)
+    private val pendingCount = AtomicInteger(0)
+    private val batchTotal = AtomicInteger(0)
+    private val batchDone = AtomicInteger(0)
+    private val batchFailed = AtomicInteger(0)
+
+    private var hideBadgeJob: Job? = null
+    private var lastNotifTimeMs = 0L
+
+    @Volatile
+    private var progressVisible = false
+    @Volatile
+    private var currentBadgeText = ""
+    @Volatile
+    private var currentPercent = -1
+
     private lateinit var windowManager: WindowManager
 
     private var overlayView: View? = null
     private lateinit var overlayRoot: LinearLayout
+    private lateinit var mainColumn: LinearLayout
+    private lateinit var topRow: LinearLayout
     private lateinit var expandedPanel: LinearLayout
+    private lateinit var bubbleContainer: FrameLayout
     private lateinit var bubbleIcon: ImageView
+    private lateinit var progressRing: CircleProgressRingView
     private lateinit var edgeTab: ImageView
+    private lateinit var tvProgressSide: TextView
+    private lateinit var tvProgressBelow: TextView
     private lateinit var params: WindowManager.LayoutParams
 
     private var dismissView: View? = null
@@ -85,7 +115,7 @@ class OverlayService : Service() {
         isRunning = true
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
-        bubbleSizePx = dp(46)
+        bubbleSizePx = dp(48)
         tabWidthPx = dp(22)
         tabHeightPx = dp(52)
         panelGapPx = dp(6)
@@ -95,9 +125,10 @@ class OverlayService : Service() {
         minY = dp(24)
 
         createNotificationChannels()
-        startForeground(NOTIF_ID, buildOverlayNotification())
+        startForeground(NOTIF_OVERLAY_ID, buildOverlayNotification())
         setupDismissOverlay()
         setupOverlayView()
+        startQueueWorker()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -109,11 +140,234 @@ class OverlayService : Service() {
             ACTION_DOWNLOAD_URL -> {
                 val url = intent.getStringExtra(EXTRA_URL)
                 if (!url.isNullOrBlank()) {
-                    handleDownload(url)
+                    enqueueDownload(url)
                 }
             }
         }
         return START_STICKY
+    }
+
+    private fun enqueueDownload(url: String) {
+        val folderUri = Prefs.getSaveUri(this)
+        if (folderUri == null) {
+            Prefs.setPendingUrl(this, url)
+            val intent = Intent(this, FolderPickerActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            return
+        }
+
+        val nowPending = pendingCount.incrementAndGet()
+        batchTotal.incrementAndGet()
+        downloadQueue.trySend(url)
+
+        hideBadgeJob?.cancel()
+        if (nowPending > 1) {
+            Toast.makeText(this, "В очереди (#$nowPending)", Toast.LENGTH_SHORT).show()
+            val badge = currentBadgeText.substringBefore("·").ifBlank { "…" }
+            val extra = nowPending - 1
+            updateOverlayProgress("$badge·$extra", currentPercent, visible = true)
+        } else {
+            updateOverlayProgress("…", -1, visible = true)
+            updateProgressNotification(-1, "В очереди…", remaining = 0, force = true)
+        }
+    }
+
+    private fun startQueueWorker() {
+        scope.launch {
+            for (url in downloadQueue) {
+                val folderUri = Prefs.getSaveUri(this@OverlayService)
+                if (folderUri == null) {
+                    pendingCount.decrementAndGet()
+                    continue
+                }
+
+                val remainingAfterThis = (pendingCount.get() - 1).coerceAtLeast(0)
+                withContext(Dispatchers.Main) {
+                    updateOverlayProgress(formatBadgeText(-1, remainingAfterThis), -1, visible = true)
+                    updateProgressNotification(-1, "Поиск медиа…", remainingAfterThis, force = true)
+                }
+
+                val result = MediaDownloader.download(
+                    context = this@OverlayService,
+                    inputUrl = url,
+                    folderUri = folderUri
+                ) { pct, statusText ->
+                    val rem = (pendingCount.get() - 1).coerceAtLeast(0)
+                    val badge = formatBadgeText(pct, rem)
+                    scope.launch(Dispatchers.Main) {
+                        updateOverlayProgress(badge, pct, visible = true)
+                        updateProgressNotification(
+                            percent = pct,
+                            statusText = statusText,
+                            remaining = rem,
+                            force = (pct == 100)
+                        )
+                    }
+                }
+
+                val left = pendingCount.decrementAndGet().coerceAtLeast(0)
+                when (result) {
+                    is DownloadResult.Success -> {
+                        batchDone.incrementAndGet()
+                        val msg = if (result.count == 1) {
+                            "Сохранено: ${result.firstFileName}"
+                        } else {
+                            "Сохранено файлов: ${result.count}"
+                        }
+                        withContext(Dispatchers.Main) {
+                            if (left == 0) {
+                                finishBatch(lastMessage = msg)
+                            } else {
+                                Toast.makeText(this@OverlayService, msg, Toast.LENGTH_SHORT).show()
+                                updateProgressNotification(0, "Следующая ссылка…", left - 1, force = true)
+                            }
+                        }
+                    }
+                    is DownloadResult.Error -> {
+                        batchFailed.incrementAndGet()
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(this@OverlayService, result.message, Toast.LENGTH_LONG).show()
+                            if (left == 0) {
+                                finishBatch(lastMessage = result.message, isError = true)
+                            } else {
+                                notifyDone(result.message)
+                                updateProgressNotification(0, "Следующая ссылка…", left - 1, force = true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun finishBatch(lastMessage: String, isError: Boolean = false) {
+        val total = batchTotal.getAndSet(0)
+        val done = batchDone.getAndSet(0)
+        val failed = batchFailed.getAndSet(0)
+
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.cancel(NOTIF_PROGRESS_ID)
+
+        val summary = if (total > 1) {
+            if (failed > 0) {
+                "Очередь завершена: $done/$total (ошибок: $failed)"
+            } else {
+                "Очередь завершена: скачано $done из $total"
+            }
+        } else {
+            lastMessage
+        }
+
+        if (!isError || total > 1) {
+            Toast.makeText(this, summary, Toast.LENGTH_LONG).show()
+        }
+        notifyDone(summary)
+
+        val allFailed = failed == total && total > 0
+        updateOverlayProgress(if (allFailed) "!" else "100%", if (allFailed) 0 else 100, visible = true)
+        hideBadgeJob?.cancel()
+        hideBadgeJob = scope.launch(Dispatchers.Main) {
+            delay(1600)
+            if (pendingCount.get() == 0) {
+                updateOverlayProgress("", 0, visible = false)
+            }
+        }
+    }
+
+    private fun formatBadgeText(percent: Int, remaining: Int): String {
+        val pctPart = if (percent < 0) "…" else "$percent%"
+        return if (remaining > 0) "$pctPart·$remaining" else pctPart
+    }
+
+    private fun updateOverlayProgress(text: String, percent: Int, visible: Boolean) {
+        progressVisible = visible
+        currentBadgeText = text
+        currentPercent = percent
+        if (visible && text.isNotEmpty()) {
+            tvProgressSide.text = text
+            tvProgressBelow.text = text
+        }
+        syncProgressBadgePlacement()
+        safeUpdateLayout()
+    }
+
+    private fun syncProgressBadgePlacement() {
+        if (!progressVisible) {
+            tvProgressSide.visibility = View.GONE
+            tvProgressBelow.visibility = View.GONE
+            progressRing.setProgress(0, visible = false)
+            return
+        }
+
+        if (mode == Mode.COLLAPSED) {
+            progressRing.setProgress(0, visible = false)
+            tvProgressBelow.visibility = View.GONE
+            tvProgressSide.visibility = View.VISIBLE
+            arrangeSideBadgeForEdge(dockedRight)
+            // Keep edge arrow flush against the screen edge
+            val screenW = resources.displayMetrics.widthPixels
+            if (dockedRight) {
+                tvProgressSide.measure(
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                )
+                val sideLp = tvProgressSide.layoutParams as LinearLayout.LayoutParams
+                val totalW = tabWidthPx + tvProgressSide.measuredWidth + sideLp.marginStart + sideLp.marginEnd
+                params.x = (screenW - totalW).coerceAtLeast(0)
+            } else {
+                params.x = 0
+            }
+        } else {
+            tvProgressSide.visibility = View.GONE
+            tvProgressBelow.visibility = View.VISIBLE
+            progressRing.setProgress(currentPercent, visible = true)
+        }
+    }
+
+    private fun arrangeSideBadgeForEdge(onRightEdge: Boolean) {
+        if (onRightEdge) {
+            if (overlayRoot.getChildAt(0) !== tvProgressSide) {
+                overlayRoot.removeView(tvProgressSide)
+                overlayRoot.addView(tvProgressSide, 0)
+            }
+        } else {
+            if (overlayRoot.getChildAt(overlayRoot.childCount - 1) !== tvProgressSide) {
+                overlayRoot.removeView(tvProgressSide)
+                overlayRoot.addView(tvProgressSide)
+            }
+        }
+    }
+
+    private fun updateProgressNotification(
+        percent: Int,
+        statusText: String,
+        remaining: Int,
+        force: Boolean = false
+    ) {
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastNotifTimeMs) < 220L) return
+        lastNotifTimeMs = now
+
+        val title = if (percent < 0) "QuickDrop · Загрузка…" else "QuickDrop · $percent%"
+        val queueSuffix = if (remaining > 0) " · в очереди: $remaining" else ""
+        val openIntent = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val nm = getSystemService(NotificationManager::class.java)
+        val n = NotificationCompat.Builder(this, CHANNEL_DOWNLOAD)
+            .setSmallIcon(R.drawable.ic_bubble_main)
+            .setContentTitle(title)
+            .setContentText("$statusText$queueSuffix")
+            .setContentIntent(openIntent)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+            .setProgress(100, percent.coerceAtLeast(0), percent < 0)
+            .build()
+        nm.notify(NOTIF_PROGRESS_ID, n)
     }
 
     @SuppressLint("InflateParams")
@@ -141,9 +395,15 @@ class OverlayService : Service() {
     private fun setupOverlayView() {
         val view = LayoutInflater.from(this).inflate(R.layout.overlay_bubble, null)
         overlayRoot = view.findViewById(R.id.overlayRoot)
+        mainColumn = view.findViewById(R.id.mainColumn)
+        topRow = view.findViewById(R.id.topRow)
         expandedPanel = view.findViewById(R.id.expandedPanel)
+        bubbleContainer = view.findViewById(R.id.bubbleContainer)
         bubbleIcon = view.findViewById(R.id.bubbleIcon)
+        progressRing = view.findViewById(R.id.progressRing)
         edgeTab = view.findViewById(R.id.edgeTab)
+        tvProgressSide = view.findViewById(R.id.tvProgressSide)
+        tvProgressBelow = view.findViewById(R.id.tvProgressBelow)
         val btnPaste = view.findViewById<ImageButton>(R.id.btnPaste)
         val btnFolder = view.findViewById<ImageButton>(R.id.btnFolder)
 
@@ -290,9 +550,11 @@ class OverlayService : Service() {
                         val pulledAway = if (dockedRight) dx < -dp(28) else dx > dp(28)
                         if (pulledAway && !poppedToBubble) {
                             poppedToBubble = true
-                            bubbleIcon.visibility = View.VISIBLE
+                            mode = Mode.BUBBLE
+                            bubbleContainer.visibility = View.VISIBLE
                             edgeTab.visibility = View.GONE
                             expandedPanel.visibility = View.GONE
+                            syncProgressBadgePlacement()
                         }
 
                         if (poppedToBubble) {
@@ -301,10 +563,9 @@ class OverlayService : Service() {
                             params.x = anchorX
                             params.y = anchorY
                         } else {
-                            val screenW = resources.displayMetrics.widthPixels
                             anchorY = clampY(initialY + dy, tabHeightPx)
-                            params.x = if (dockedRight) (screenW - tabWidthPx).coerceAtLeast(0) else 0
                             params.y = anchorY
+                            syncProgressBadgePlacement()
                         }
                         safeUpdateLayout()
                         updateDismissHover(event.rawX, event.rawY)
@@ -357,7 +618,7 @@ class OverlayService : Service() {
         when (newMode) {
             Mode.COLLAPSED -> {
                 expandedPanel.visibility = View.GONE
-                bubbleIcon.visibility = View.GONE
+                bubbleContainer.visibility = View.GONE
                 edgeTab.visibility = View.VISIBLE
                 if (dockedRight) {
                     edgeTab.setBackgroundResource(R.drawable.bg_edge_tab_right)
@@ -374,7 +635,7 @@ class OverlayService : Service() {
             Mode.BUBBLE -> {
                 expandedPanel.visibility = View.GONE
                 edgeTab.visibility = View.GONE
-                bubbleIcon.visibility = View.VISIBLE
+                bubbleContainer.visibility = View.VISIBLE
                 anchorX = clampBubbleX(anchorX)
                 anchorY = clampY(anchorY, bubbleSizePx)
                 params.x = anchorX
@@ -382,7 +643,7 @@ class OverlayService : Service() {
             }
             Mode.PANEL -> {
                 edgeTab.visibility = View.GONE
-                bubbleIcon.visibility = View.VISIBLE
+                bubbleContainer.visibility = View.VISIBLE
                 expandedPanel.visibility = View.VISIBLE
 
                 val openLeft = (anchorX + bubbleSizePx / 2) >= screenW / 2
@@ -404,6 +665,7 @@ class OverlayService : Service() {
             }
         }
 
+        syncProgressBadgePlacement()
         safeUpdateLayout()
 
         if (persist) {
@@ -425,18 +687,18 @@ class OverlayService : Service() {
             lp.marginStart = 0
             lp.marginEnd = panelGapPx
             expandedPanel.layoutParams = lp
-            if (overlayRoot.getChildAt(0) !== expandedPanel) {
-                overlayRoot.removeView(expandedPanel)
-                overlayRoot.addView(expandedPanel, 0)
+            if (topRow.getChildAt(0) !== expandedPanel) {
+                topRow.removeView(expandedPanel)
+                topRow.addView(expandedPanel, 0)
             }
         } else {
             lp.marginStart = panelGapPx
             lp.marginEnd = 0
             expandedPanel.layoutParams = lp
-            val targetIndex = overlayRoot.indexOfChild(bubbleIcon) + 1
-            if (overlayRoot.getChildAt(targetIndex) !== expandedPanel) {
-                overlayRoot.removeView(expandedPanel)
-                overlayRoot.addView(expandedPanel, (overlayRoot.indexOfChild(bubbleIcon) + 1))
+            val targetIndex = topRow.indexOfChild(bubbleContainer) + 1
+            if (topRow.getChildAt(targetIndex) !== expandedPanel) {
+                topRow.removeView(expandedPanel)
+                topRow.addView(expandedPanel, (topRow.indexOfChild(bubbleContainer) + 1))
             }
         }
     }
@@ -515,40 +777,6 @@ class OverlayService : Service() {
         return (value * resources.displayMetrics.density).toInt()
     }
 
-    private fun handleDownload(url: String) {
-        val folderUri = Prefs.getSaveUri(this)
-        if (folderUri == null) {
-            Prefs.setPendingUrl(this, url)
-            val intent = Intent(this, FolderPickerActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(intent)
-            return
-        }
-
-        Toast.makeText(this, "Скачиваю…", Toast.LENGTH_SHORT).show()
-        scope.launch {
-            val result = MediaDownloader.download(this@OverlayService, url, folderUri)
-            withContext(Dispatchers.Main) {
-                when (result) {
-                    is DownloadResult.Success -> {
-                        val msg = if (result.count == 1) {
-                            "Сохранено: ${result.firstFileName}"
-                        } else {
-                            "Сохранено файлов: ${result.count}"
-                        }
-                        Toast.makeText(this@OverlayService, msg, Toast.LENGTH_LONG).show()
-                        notifyDownload(msg)
-                    }
-                    is DownloadResult.Error -> {
-                        Toast.makeText(this@OverlayService, result.message, Toast.LENGTH_LONG).show()
-                        notifyDownload(result.message)
-                    }
-                }
-            }
-        }
-    }
-
     private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
@@ -563,7 +791,7 @@ class OverlayService : Service() {
                 NotificationChannel(
                     CHANNEL_DOWNLOAD,
                     getString(R.string.download_channel_name),
-                    NotificationManager.IMPORTANCE_DEFAULT
+                    NotificationManager.IMPORTANCE_LOW
                 )
             )
         }
@@ -583,7 +811,7 @@ class OverlayService : Service() {
             .build()
     }
 
-    private fun notifyDownload(text: String) {
+    private fun notifyDone(text: String) {
         val nm = getSystemService(NotificationManager::class.java)
         val n = NotificationCompat.Builder(this, CHANNEL_DOWNLOAD)
             .setSmallIcon(R.drawable.ic_bubble_main)
@@ -591,12 +819,16 @@ class OverlayService : Service() {
             .setContentText(text)
             .setAutoCancel(true)
             .build()
-        nm.notify((System.currentTimeMillis() and 0xFFFF).toInt(), n)
+        nm.notify(NOTIF_DONE_ID, n)
     }
 
     override fun onDestroy() {
         isRunning = false
+        hideBadgeJob?.cancel()
+        downloadQueue.close()
         scope.cancel()
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.cancel(NOTIF_PROGRESS_ID)
         overlayView?.let {
             try {
                 windowManager.removeView(it)

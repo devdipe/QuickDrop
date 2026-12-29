@@ -7,64 +7,137 @@
     android:orientation="horizontal"
     android:padding="0dp">
 
-    <!-- Expanded pill with 2 action icons (reordered dynamically for left/right side) -->
-    <LinearLayout
-        android:id="@+id/expandedPanel"
+    <!-- Side translucent percentage badge shown beside the edge arrow tab -->
+    <TextView
+        android:id="@+id/tvProgressSide"
         android:layout_width="wrap_content"
-        android:layout_height="48dp"
-        android:background="@drawable/bg_panel_pill"
-        android:elevation="8dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="4dp"
+        android:layout_marginEnd="4dp"
+        android:background="@drawable/bg_progress_badge"
+        android:elevation="6dp"
+        android:includeFontPadding="false"
         android:paddingStart="6dp"
+        android:paddingTop="3dp"
         android:paddingEnd="6dp"
-        android:visibility="gone">
-
-        <ImageButton
-            android:id="@+id/btnPaste"
-            android:layout_width="38dp"
-            android:layout_height="38dp"
-            android:layout_marginEnd="6dp"
-            android:background="@drawable/bg_action_btn"
-            android:contentDescription="@string/paste_cd"
-            android:padding="8dp"
-            android:scaleType="fitCenter"
-            android:src="@drawable/ic_paste_clipboard" />
-
-        <ImageButton
-            android:id="@+id/btnFolder"
-            android:layout_width="38dp"
-            android:layout_height="38dp"
-            android:background="@drawable/bg_action_btn"
-            android:contentDescription="@string/folder_cd"
-            android:padding="8dp"
-            android:scaleType="fitCenter"
-            android:src="@drawable/ic_folder_pick" />
-    </LinearLayout>
-
-    <!-- Main floating gray circle icon -->
-    <ImageView
-        android:id="@+id/bubbleIcon"
-        android:layout_width="46dp"
-        android:layout_height="46dp"
-        android:background="@drawable/bg_bubble_dock"
-        android:contentDescription="@string/bubble_cd"
-        android:elevation="10dp"
-        android:padding="11dp"
-        android:scaleType="fitCenter"
-        android:src="@drawable/ic_bubble_main" />
-
-    <!-- Tiny edge-docked arrow tab shown when tucked to the side -->
-    <ImageView
-        android:id="@+id/edgeTab"
-        android:layout_width="22dp"
-        android:layout_height="52dp"
-        android:background="@drawable/bg_edge_tab_right"
-        android:contentDescription="@string/edge_tab_cd"
-        android:elevation="8dp"
-        android:padding="3dp"
-        android:scaleType="centerInside"
-        android:src="@drawable/ic_chevron_left"
+        android:paddingBottom="3dp"
+        android:text="0%"
+        android:textColor="#D9F4F4F5"
+        android:textSize="9.5sp"
+        android:textStyle="bold"
         android:visibility="gone" />
+
+    <!-- Main vertical stack: bubble/panel/edgeTab on top, below-percentage badge underneath -->
+    <LinearLayout
+        android:id="@+id/mainColumn"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:gravity="center_horizontal"
+        android:orientation="vertical">
+
+        <LinearLayout
+            android:id="@+id/topRow"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <!-- Expanded pill with 2 action icons (reordered dynamically for left/right side) -->
+            <LinearLayout
+                android:id="@+id/expandedPanel"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:background="@drawable/bg_panel_pill"
+                android:elevation="8dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp"
+                android:visibility="gone">
+
+                <ImageButton
+                    android:id="@+id/btnPaste"
+                    android:layout_width="38dp"
+                    android:layout_height="38dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/bg_action_btn"
+                    android:contentDescription="@string/paste_cd"
+                    android:padding="8dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_paste_clipboard" />
+
+                <ImageButton
+                    android:id="@+id/btnFolder"
+                    android:layout_width="38dp"
+                    android:layout_height="38dp"
+                    android:background="@drawable/bg_action_btn"
+                    android:contentDescription="@string/folder_cd"
+                    android:padding="8dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_folder_pick" />
+            </LinearLayout>
+
+            <!-- Main floating gray circle icon with circular progress ring -->
+            <FrameLayout
+                android:id="@+id/bubbleContainer"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:elevation="10dp">
+
+                <ImageView
+                    android:id="@+id/bubbleIcon"
+                    android:layout_width="46dp"
+                    android:layout_height="46dp"
+                    android:layout_gravity="center"
+                    android:background="@drawable/bg_bubble_dock"
+                    android:contentDescription="@string/bubble_cd"
+                    android:padding="11dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_bubble_main" />
+
+                <com.antigravity.quickdrop.CircleProgressRingView
+                    android:id="@+id/progressRing"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:clickable="false"
+                    android:focusable="false"
+                    android:visibility="gone" />
+            </FrameLayout>
+
+            <!-- Tiny edge-docked arrow tab shown when tucked to the side -->
+            <ImageView
+                android:id="@+id/edgeTab"
+                android:layout_width="22dp"
+                android:layout_height="52dp"
+                android:background="@drawable/bg_edge_tab_right"
+                android:contentDescription="@string/edge_tab_cd"
+                android:elevation="8dp"
+                android:padding="3dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_chevron_left"
+                android:visibility="gone" />
+
+        </LinearLayout>
+
+        <!-- Below translucent percentage badge shown underneath the circle -->
+        <TextView
+            android:id="@+id/tvProgressBelow"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="3dp"
+            android:background="@drawable/bg_progress_badge"
+            android:elevation="6dp"
+            android:includeFontPadding="false"
+            android:paddingStart="6dp"
+            android:paddingTop="2dp"
+            android:paddingEnd="6dp"
+            android:paddingBottom="2dp"
+            android:text="0%"
+            android:textColor="#D9F4F4F5"
+            android:textSize="9.5sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+    </LinearLayout>
 
 </LinearLayout>

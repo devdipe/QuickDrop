@@ -60,9 +60,16 @@ object MediaDownloader {
         }
     }
 
-    fun download(context: Context, inputUrl: String, folderUri: Uri): DownloadResult {
+    fun download(
+        context: Context,
+        inputUrl: String,
+        folderUri: Uri,
+        onProgress: (percent: Int, statusText: String) -> Unit = { _, _ -> }
+    ): DownloadResult {
         val tree = DocumentFile.fromTreeUri(context, folderUri)
             ?: return DownloadResult.Error("Не удалось открыть выбранную папку")
+
+        onProgress(-1, "Поиск медиа…")
 
         val items = try {
             resolveMediaItems(inputUrl.trim())
@@ -78,12 +85,29 @@ object MediaDownloader {
         var firstName = ""
         val stamp = System.currentTimeMillis()
         var lastError: String? = null
+        val total = items.size
 
         for ((index, item) in items.withIndex()) {
-            val suffix = if (items.size == 1) "" else "_${index + 1}"
+            val suffix = if (total == 1) "" else "_${index + 1}"
+            val itemLabel = if (total == 1) "" else " (${index + 1}/$total)"
+            val scopedProgress: (Int, String) -> Unit = { itemPct, text ->
+                val overall = if (itemPct < 0) {
+                    if (total > 1) (index * 100) / total else -1
+                } else {
+                    (((index * 100) + itemPct.coerceIn(0, 100)) / total).coerceIn(0, 100)
+                }
+                onProgress(overall, "$text$itemLabel")
+            }
+
             try {
                 if (item.audioCandidateUrls.isNotEmpty()) {
-                    val savedName = downloadAndMux(context, tree, item, "quickdrop_$stamp$suffix")
+                    val savedName = downloadAndMux(
+                        context,
+                        tree,
+                        item,
+                        "quickdrop_$stamp$suffix",
+                        scopedProgress
+                    )
                     if (savedName != null) {
                         if (firstName.isEmpty()) firstName = savedName
                         savedCount++
@@ -91,7 +115,13 @@ object MediaDownloader {
                     }
                 }
 
-                val savedName = downloadSingle(context, tree, item, "quickdrop_$stamp$suffix")
+                val savedName = downloadSingle(
+                    context,
+                    tree,
+                    item,
+                    "quickdrop_$stamp$suffix",
+                    scopedProgress
+                )
                 if (savedName != null) {
                     if (firstName.isEmpty()) firstName = savedName
                     savedCount++
@@ -102,6 +132,7 @@ object MediaDownloader {
         }
 
         return if (savedCount > 0) {
+            onProgress(100, "Готово")
             DownloadResult.Success(savedCount, firstName)
         } else {
             val detail = if (!lastError.isNullOrBlank()) ": $lastError" else ""
@@ -113,8 +144,10 @@ object MediaDownloader {
         context: Context,
         tree: DocumentFile,
         item: MediaItem,
-        baseName: String
+        baseName: String,
+        onProgress: (Int, String) -> Unit
     ): String? {
+        onProgress(0, "Скачивание…")
         val req = buildRequest(item.url, item.headers)
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
@@ -134,8 +167,11 @@ object MediaDownloader {
             }
             val fileName = "$baseName.$finalExt"
             val doc = tree.createFile(finalMime, fileName) ?: return null
+            val totalBytes = body.contentLength()
             context.contentResolver.openOutputStream(doc.uri)?.use { out ->
-                body.byteStream().copyTo(out)
+                copyStreamWithProgress(body.byteStream(), out, totalBytes) { pct ->
+                    onProgress(pct, "Скачивание…")
+                }
             } ?: return null
             return fileName
         }
@@ -145,33 +181,55 @@ object MediaDownloader {
         context: Context,
         tree: DocumentFile,
         item: MediaItem,
-        baseName: String
+        baseName: String,
+        onProgress: (Int, String) -> Unit
     ): String? {
         val videoTemp = File.createTempFile("qd_vid_", ".mp4", context.cacheDir)
         val audioTemp = File.createTempFile("qd_aud_", ".m4a", context.cacheDir)
         val outTemp = File.createTempFile("qd_out_", ".mp4", context.cacheDir)
         return try {
-            val videoOk = downloadToFile(item.url, item.headers, videoTemp)
+            onProgress(0, "Скачивание видео…")
+            val videoOk = downloadToFile(item.url, item.headers, videoTemp) { pct ->
+                val scaled = if (pct < 0) -1 else (pct * 75) / 100
+                onProgress(scaled, "Скачивание видео…")
+            }
             if (!videoOk) return null
 
             var audioOk = false
             for (audioUrl in item.audioCandidateUrls) {
-                if (downloadToFile(audioUrl, item.headers, audioTemp)) {
+                onProgress(76, "Скачивание звука…")
+                if (downloadToFile(audioUrl, item.headers, audioTemp) { pct ->
+                        val scaled = if (pct < 0) 80 else 75 + (pct * 17) / 100
+                        onProgress(scaled, "Скачивание звука…")
+                    }
+                ) {
                     audioOk = true
                     break
                 }
             }
 
-            val fileToSave = if (audioOk && MediaMuxerHelper.muxVideoAndAudio(videoTemp, audioTemp, outTemp)) {
-                outTemp
+            val fileToSave = if (audioOk) {
+                onProgress(94, "Склейка видео и звука…")
+                if (MediaMuxerHelper.muxVideoAndAudio(videoTemp, audioTemp, outTemp)) {
+                    outTemp
+                } else {
+                    videoTemp
+                }
             } else {
                 videoTemp
             }
 
+            onProgress(97, "Сохранение…")
             val fileName = "$baseName.mp4"
             val doc = tree.createFile("video/mp4", fileName) ?: return null
+            val saveTotal = fileToSave.length()
             context.contentResolver.openOutputStream(doc.uri)?.use { out ->
-                fileToSave.inputStream().use { input -> input.copyTo(out) }
+                fileToSave.inputStream().use { input ->
+                    copyStreamWithProgress(input, out, saveTotal) { pct ->
+                        val scaled = if (pct < 0) 98 else 97 + (pct * 3) / 100
+                        onProgress(scaled, "Сохранение…")
+                    }
+                }
             } ?: return null
             fileName
         } finally {
@@ -184,21 +242,57 @@ object MediaDownloader {
     private fun downloadToFile(
         url: String,
         headers: Map<String, String>,
-        target: File
+        target: File,
+        onProgress: (Int) -> Unit = {}
     ): Boolean {
         val req = buildRequest(url, headers)
         return try {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return false
                 val body = resp.body ?: return false
+                val totalBytes = body.contentLength()
                 target.outputStream().use { out ->
-                    body.byteStream().copyTo(out)
+                    copyStreamWithProgress(body.byteStream(), out, totalBytes, onProgress)
                 }
                 target.length() > 0L
             }
         } catch (_: Exception) {
             false
         }
+    }
+
+    private fun copyStreamWithProgress(
+        input: java.io.InputStream,
+        output: java.io.OutputStream,
+        totalBytes: Long,
+        onProgress: (Int) -> Unit
+    ) {
+        val buffer = ByteArray(16 * 1024)
+        var bytesRead = 0L
+        var lastPct = -2
+        var lastNotifyMs = 0L
+
+        if (totalBytes <= 0L) {
+            onProgress(-1)
+        }
+
+        while (true) {
+            val read = input.read(buffer)
+            if (read == -1) break
+            output.write(buffer, 0, read)
+            bytesRead += read
+
+            if (totalBytes > 0L) {
+                val pct = ((bytesRead * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                val now = System.currentTimeMillis()
+                if (pct != lastPct && (now - lastNotifyMs >= 140L || pct == 100)) {
+                    lastPct = pct
+                    lastNotifyMs = now
+                    onProgress(pct)
+                }
+            }
+        }
+        output.flush()
     }
 
     private fun buildRequest(url: String, headers: Map<String, String>): Request {
