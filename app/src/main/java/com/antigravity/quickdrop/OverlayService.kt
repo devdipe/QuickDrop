@@ -12,6 +12,7 @@ import android.graphics.PixelFormat
 import android.os.Build
 import android.os.IBinder
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
@@ -28,6 +29,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.hypot
 
 class OverlayService : Service() {
 
@@ -46,11 +48,35 @@ class OverlayService : Service() {
             private set
     }
 
+    private enum class Mode { COLLAPSED, BUBBLE, PANEL }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var windowManager: WindowManager
+
     private var overlayView: View? = null
+    private lateinit var overlayRoot: LinearLayout
+    private lateinit var expandedPanel: LinearLayout
+    private lateinit var bubbleIcon: ImageView
+    private lateinit var edgeTab: ImageView
     private lateinit var params: WindowManager.LayoutParams
-    private var isExpanded = false
+
+    private var dismissView: View? = null
+    private var dismissTarget: ImageView? = null
+    private var isOverDismiss = false
+
+    private var mode = Mode.COLLAPSED
+    private var dockedRight = true
+    private var anchorX = 0
+    private var anchorY = 0
+
+    private var bubbleSizePx = 0
+    private var tabWidthPx = 0
+    private var tabHeightPx = 0
+    private var panelGapPx = 0
+    private var edgeSnapPx = 0
+    private var dragSlopPx = 0
+    private var dismissRadiusPx = 0
+    private var minY = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -58,8 +84,19 @@ class OverlayService : Service() {
         super.onCreate()
         isRunning = true
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+
+        bubbleSizePx = dp(46)
+        tabWidthPx = dp(22)
+        tabHeightPx = dp(52)
+        panelGapPx = dp(6)
+        edgeSnapPx = dp(24)
+        dragSlopPx = dp(6)
+        dismissRadiusPx = dp(76)
+        minY = dp(24)
+
         createNotificationChannels()
         startForeground(NOTIF_ID, buildOverlayNotification())
+        setupDismissOverlay()
         setupOverlayView()
     }
 
@@ -79,97 +116,403 @@ class OverlayService : Service() {
         return START_STICKY
     }
 
+    @SuppressLint("InflateParams")
+    private fun setupDismissOverlay() {
+        val view = LayoutInflater.from(this).inflate(R.layout.overlay_dismiss, null)
+        dismissTarget = view.findViewById(R.id.dismissTarget)
+
+        val dParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        }
+
+        dismissView = view
+        windowManager.addView(view, dParams)
+    }
+
     @SuppressLint("ClickableViewAccessibility", "InflateParams")
     private fun setupOverlayView() {
         val view = LayoutInflater.from(this).inflate(R.layout.overlay_bubble, null)
-        val bubble = view.findViewById<ImageView>(R.id.bubbleIcon)
-        val panel = view.findViewById<LinearLayout>(R.id.expandedPanel)
+        overlayRoot = view.findViewById(R.id.overlayRoot)
+        expandedPanel = view.findViewById(R.id.expandedPanel)
+        bubbleIcon = view.findViewById(R.id.bubbleIcon)
+        edgeTab = view.findViewById(R.id.edgeTab)
         val btnPaste = view.findViewById<ImageButton>(R.id.btnPaste)
         val btnFolder = view.findViewById<ImageButton>(R.id.btnFolder)
 
         val metrics = resources.displayMetrics
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_PHONE
-        }
+        val defaultY = metrics.heightPixels / 3
+        val defaultX = (metrics.widthPixels - bubbleSizePx - dp(10)).coerceAtLeast(0)
+        val saved = Prefs.getBubbleState(this, defaultX, defaultY)
+
+        anchorX = clampBubbleX(saved.x)
+        anchorY = clampY(saved.y, if (saved.collapsed) tabHeightPx else bubbleSizePx)
+        dockedRight = saved.dockedRight
+        mode = if (saved.collapsed) Mode.COLLAPSED else Mode.BUBBLE
 
         params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            type,
+            overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.END
-            x = 0
-            y = metrics.heightPixels / 3
+            gravity = Gravity.TOP or Gravity.START
+            x = anchorX
+            y = anchorY
         }
 
         btnPaste.setOnClickListener {
-            togglePanel(panel, false)
-            val intent = Intent(this, PasteActionActivity::class.java).apply {
+            applyMode(Mode.BUBBLE, persist = true)
+            startActivity(Intent(this, PasteActionActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(intent)
+            })
         }
 
         btnFolder.setOnClickListener {
-            togglePanel(panel, false)
-            val intent = Intent(this, FolderPickerActivity::class.java).apply {
+            applyMode(Mode.BUBBLE, persist = true)
+            startActivity(Intent(this, FolderPickerActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(intent)
+            })
         }
 
+        attachBubbleTouchListener()
+        attachEdgeTabTouchListener()
+
+        overlayView = view
+        windowManager.addView(view, params)
+        applyMode(mode, persist = false)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachBubbleTouchListener() {
         var initialX = 0
         var initialY = 0
         var initialTouchX = 0f
         var initialTouchY = 0f
         var moved = false
 
-        bubble.setOnTouchListener { _, event ->
+        bubbleIcon.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    initialX = params.x
-                    initialY = params.y
+                    initialX = anchorX
+                    initialY = anchorY
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
                     moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = (initialTouchX - event.rawX).toInt()
+                    val dx = (event.rawX - initialTouchX).toInt()
                     val dy = (event.rawY - initialTouchY).toInt()
-                    if (abs(dx) > 10 || abs(dy) > 10) moved = true
-                    params.x = initialX + dx
-                    params.y = initialY + dy
-                    windowManager.updateViewLayout(view, params)
+                    if (!moved && (abs(dx) > dragSlopPx || abs(dy) > dragSlopPx)) {
+                        moved = true
+                        if (mode == Mode.PANEL) {
+                            applyMode(Mode.BUBBLE, persist = false)
+                        }
+                        showDismissZone(true)
+                    }
+                    if (moved) {
+                        anchorX = clampBubbleX(initialX + dx)
+                        anchorY = clampY(initialY + dy, bubbleSizePx)
+                        params.x = anchorX
+                        params.y = anchorY
+                        safeUpdateLayout()
+                        updateDismissHover(event.rawX, event.rawY)
+                    }
                     true
                 }
-                MotionEvent.ACTION_UP -> {
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    showDismissZone(false)
                     if (!moved) {
-                        togglePanel(panel, !isExpanded)
+                        val next = if (mode == Mode.PANEL) Mode.BUBBLE else Mode.PANEL
+                        applyMode(next, persist = false)
+                    } else if (isOverDismiss) {
+                        isOverDismiss = false
+                        bubbleIcon.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        stopSelf()
                     } else {
-                        // Snap to nearest side edge
                         val screenW = resources.displayMetrics.widthPixels
-                        params.x = if (params.x > screenW / 2) screenW - view.width else 0
-                        windowManager.updateViewLayout(view, params)
+                        when {
+                            anchorX <= edgeSnapPx -> {
+                                dockedRight = false
+                                applyMode(Mode.COLLAPSED, persist = true)
+                            }
+                            anchorX + bubbleSizePx >= screenW - edgeSnapPx -> {
+                                dockedRight = true
+                                applyMode(Mode.COLLAPSED, persist = true)
+                            }
+                            else -> {
+                                applyMode(Mode.BUBBLE, persist = true)
+                            }
+                        }
                     }
                     true
                 }
                 else -> false
             }
         }
-
-        overlayView = view
-        windowManager.addView(view, params)
     }
 
-    private fun togglePanel(panel: View, expand: Boolean) {
-        isExpanded = expand
-        panel.visibility = if (expand) View.VISIBLE else View.GONE
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachEdgeTabTouchListener() {
+        var initialY = 0
+        var initialTouchX = 0f
+        var initialTouchY = 0f
+        var moved = false
+        var poppedToBubble = false
+
+        edgeTab.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialY = anchorY
+                    initialTouchX = event.rawX
+                    initialTouchY = event.rawY
+                    moved = false
+                    poppedToBubble = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - initialTouchX).toInt()
+                    val dy = (event.rawY - initialTouchY).toInt()
+                    if (!moved && (abs(dx) > dragSlopPx || abs(dy) > dragSlopPx)) {
+                        moved = true
+                        showDismissZone(true)
+                    }
+                    if (moved) {
+                        val pulledAway = if (dockedRight) dx < -dp(28) else dx > dp(28)
+                        if (pulledAway && !poppedToBubble) {
+                            poppedToBubble = true
+                            bubbleIcon.visibility = View.VISIBLE
+                            edgeTab.visibility = View.GONE
+                            expandedPanel.visibility = View.GONE
+                        }
+
+                        if (poppedToBubble) {
+                            anchorX = clampBubbleX(event.rawX.toInt() - bubbleSizePx / 2)
+                            anchorY = clampY(event.rawY.toInt() - bubbleSizePx / 2, bubbleSizePx)
+                            params.x = anchorX
+                            params.y = anchorY
+                        } else {
+                            val screenW = resources.displayMetrics.widthPixels
+                            anchorY = clampY(initialY + dy, tabHeightPx)
+                            params.x = if (dockedRight) (screenW - tabWidthPx).coerceAtLeast(0) else 0
+                            params.y = anchorY
+                        }
+                        safeUpdateLayout()
+                        updateDismissHover(event.rawX, event.rawY)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    showDismissZone(false)
+                    if (!moved) {
+                        val screenW = resources.displayMetrics.widthPixels
+                        anchorX = if (dockedRight) {
+                            (screenW - bubbleSizePx - dp(12)).coerceAtLeast(0)
+                        } else {
+                            dp(12)
+                        }
+                        applyMode(Mode.BUBBLE, persist = true)
+                    } else if (isOverDismiss) {
+                        isOverDismiss = false
+                        edgeTab.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        stopSelf()
+                    } else if (poppedToBubble) {
+                        val screenW = resources.displayMetrics.widthPixels
+                        when {
+                            anchorX <= edgeSnapPx -> {
+                                dockedRight = false
+                                applyMode(Mode.COLLAPSED, persist = true)
+                            }
+                            anchorX + bubbleSizePx >= screenW - edgeSnapPx -> {
+                                dockedRight = true
+                                applyMode(Mode.COLLAPSED, persist = true)
+                            }
+                            else -> {
+                                applyMode(Mode.BUBBLE, persist = true)
+                            }
+                        }
+                    } else {
+                        applyMode(Mode.COLLAPSED, persist = true)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun applyMode(newMode: Mode, persist: Boolean) {
+        mode = newMode
+        val screenW = resources.displayMetrics.widthPixels
+
+        when (newMode) {
+            Mode.COLLAPSED -> {
+                expandedPanel.visibility = View.GONE
+                bubbleIcon.visibility = View.GONE
+                edgeTab.visibility = View.VISIBLE
+                if (dockedRight) {
+                    edgeTab.setBackgroundResource(R.drawable.bg_edge_tab_right)
+                    edgeTab.setImageResource(R.drawable.ic_chevron_left)
+                    params.x = (screenW - tabWidthPx).coerceAtLeast(0)
+                } else {
+                    edgeTab.setBackgroundResource(R.drawable.bg_edge_tab_left)
+                    edgeTab.setImageResource(R.drawable.ic_chevron_right)
+                    params.x = 0
+                }
+                anchorY = clampY(anchorY, tabHeightPx)
+                params.y = anchorY
+            }
+            Mode.BUBBLE -> {
+                expandedPanel.visibility = View.GONE
+                edgeTab.visibility = View.GONE
+                bubbleIcon.visibility = View.VISIBLE
+                anchorX = clampBubbleX(anchorX)
+                anchorY = clampY(anchorY, bubbleSizePx)
+                params.x = anchorX
+                params.y = anchorY
+            }
+            Mode.PANEL -> {
+                edgeTab.visibility = View.GONE
+                bubbleIcon.visibility = View.VISIBLE
+                expandedPanel.visibility = View.VISIBLE
+
+                val openLeft = (anchorX + bubbleSizePx / 2) >= screenW / 2
+                arrangePanelForSide(openLeft)
+
+                expandedPanel.measure(
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                )
+                val panelW = expandedPanel.measuredWidth.coerceAtLeast(dp(94))
+
+                params.x = if (openLeft) {
+                    (anchorX - panelW - panelGapPx).coerceAtLeast(0)
+                } else {
+                    anchorX.coerceAtMost((screenW - bubbleSizePx - panelW - panelGapPx).coerceAtLeast(0))
+                }
+                anchorY = clampY(anchorY, bubbleSizePx)
+                params.y = anchorY
+            }
+        }
+
+        safeUpdateLayout()
+
+        if (persist) {
+            Prefs.setBubbleState(
+                this,
+                BubbleState(
+                    x = anchorX,
+                    y = anchorY,
+                    collapsed = (mode == Mode.COLLAPSED),
+                    dockedRight = dockedRight
+                )
+            )
+        }
+    }
+
+    private fun arrangePanelForSide(openLeft: Boolean) {
+        val lp = expandedPanel.layoutParams as LinearLayout.LayoutParams
+        if (openLeft) {
+            lp.marginStart = 0
+            lp.marginEnd = panelGapPx
+            expandedPanel.layoutParams = lp
+            if (overlayRoot.getChildAt(0) !== expandedPanel) {
+                overlayRoot.removeView(expandedPanel)
+                overlayRoot.addView(expandedPanel, 0)
+            }
+        } else {
+            lp.marginStart = panelGapPx
+            lp.marginEnd = 0
+            expandedPanel.layoutParams = lp
+            val targetIndex = overlayRoot.indexOfChild(bubbleIcon) + 1
+            if (overlayRoot.getChildAt(targetIndex) !== expandedPanel) {
+                overlayRoot.removeView(expandedPanel)
+                overlayRoot.addView(expandedPanel, (overlayRoot.indexOfChild(bubbleIcon) + 1))
+            }
+        }
+    }
+
+    private fun showDismissZone(show: Boolean) {
+        val view = dismissView ?: return
+        val target = dismissTarget ?: return
+        if (show) {
+            isOverDismiss = false
+            target.setBackgroundResource(R.drawable.bg_dismiss_zone)
+            target.scaleX = 1f
+            target.scaleY = 1f
+            view.alpha = 0f
+            view.visibility = View.VISIBLE
+            view.animate().alpha(1f).setDuration(140).start()
+        } else {
+            view.visibility = View.GONE
+            target.scaleX = 1f
+            target.scaleY = 1f
+        }
+    }
+
+    private fun updateDismissHover(rawX: Float, rawY: Float) {
+        val target = dismissTarget ?: return
+        val view = dismissView ?: return
+        if (view.visibility != View.VISIBLE) return
+
+        val loc = IntArray(2)
+        target.getLocationOnScreen(loc)
+        val cx = loc[0] + target.width / 2f
+        val cy = loc[1] + target.height / 2f
+        val dist = hypot((rawX - cx).toDouble(), (rawY - cy).toDouble())
+        val nowOver = dist <= dismissRadiusPx
+
+        if (nowOver != isOverDismiss) {
+            isOverDismiss = nowOver
+            if (nowOver) {
+                target.setBackgroundResource(R.drawable.bg_dismiss_zone_active)
+                target.animate().scaleX(1.18f).scaleY(1.18f).setDuration(110).start()
+                target.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            } else {
+                target.setBackgroundResource(R.drawable.bg_dismiss_zone)
+                target.animate().scaleX(1f).scaleY(1f).setDuration(110).start()
+            }
+        }
+    }
+
+    private fun safeUpdateLayout() {
+        val view = overlayView ?: return
+        try {
+            windowManager.updateViewLayout(view, params)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun clampBubbleX(x: Int): Int {
+        val maxX = (resources.displayMetrics.widthPixels - bubbleSizePx).coerceAtLeast(0)
+        return x.coerceIn(0, maxX)
+    }
+
+    private fun clampY(y: Int, viewHeight: Int): Int {
+        val maxY = (resources.displayMetrics.heightPixels - viewHeight - dp(12)).coerceAtLeast(minY)
+        return y.coerceIn(minY, maxY)
+    }
+
+    private fun overlayWindowType(): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+    }
+
+    private fun dp(value: Int): Int {
+        return (value * resources.displayMetrics.density).toInt()
     }
 
     private fun handleDownload(url: String) {
@@ -260,7 +603,15 @@ class OverlayService : Service() {
             } catch (_: Exception) {
             }
         }
+        dismissView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Exception) {
+            }
+        }
         overlayView = null
+        dismissView = null
+        dismissTarget = null
         super.onDestroy()
     }
 }

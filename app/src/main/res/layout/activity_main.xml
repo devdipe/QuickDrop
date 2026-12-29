@@ -89,7 +89,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="18dp"
             android:gravity="center"
-            android:text="Перетащи иконку к краю экрана. При нажатии откроются 2 кнопки: вставить ссылку из буфера и сменить папку."
+            android:text="Кружок можно зафиксировать в любом месте экрана. Уведи к краю — он свернётся в маленькую стрелочку. Потяни вниз на крестик — уберётся с экрана."
             android:textColor="#71717A"
             android:textSize="13sp" />
 

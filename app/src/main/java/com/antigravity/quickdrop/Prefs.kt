@@ -3,10 +3,22 @@ package com.antigravity.quickdrop
 import android.content.Context
 import android.net.Uri
 
+data class BubbleState(
+    val x: Int,
+    val y: Int,
+    val collapsed: Boolean,
+    val dockedRight: Boolean
+)
+
 object Prefs {
     private const val PREF_NAME = "quickdrop_prefs"
     private const val KEY_SAVE_URI = "save_tree_uri"
     private const val KEY_PENDING_URL = "pending_download_url"
+
+    private const val KEY_BUBBLE_X = "bubble_x"
+    private const val KEY_BUBBLE_Y = "bubble_y"
+    private const val KEY_BUBBLE_COLLAPSED = "bubble_collapsed"
+    private const val KEY_BUBBLE_DOCKED_RIGHT = "bubble_docked_right"
 
     fun getSaveUri(context: Context): Uri? {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -35,5 +47,25 @@ object Prefs {
             prefs.edit().remove(KEY_PENDING_URL).apply()
         }
         return url
+    }
+
+    fun getBubbleState(context: Context, defaultX: Int, defaultY: Int): BubbleState {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return BubbleState(
+            x = prefs.getInt(KEY_BUBBLE_X, defaultX),
+            y = prefs.getInt(KEY_BUBBLE_Y, defaultY),
+            collapsed = prefs.getBoolean(KEY_BUBBLE_COLLAPSED, true),
+            dockedRight = prefs.getBoolean(KEY_BUBBLE_DOCKED_RIGHT, true)
+        )
+    }
+
+    fun setBubbleState(context: Context, state: BubbleState) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_BUBBLE_X, state.x)
+            .putInt(KEY_BUBBLE_Y, state.y)
+            .putBoolean(KEY_BUBBLE_COLLAPSED, state.collapsed)
+            .putBoolean(KEY_BUBBLE_DOCKED_RIGHT, state.dockedRight)
+            .apply()
     }
 }
