@@ -24,7 +24,7 @@ sealed class UpdateCheckResult {
 
 object AppUpdater {
 
-    private const val REPO = "devdipe/antigravity-workspace"
+    private const val REPO = "devdipe/QuickDrop"
     private const val LATEST_WEB_URL = "https://github.com/$REPO/releases/latest"
     private const val LATEST_API_URL = "https://api.github.com/repos/$REPO/releases/latest"
     private const val APK_ASSET_NAME = "QuickDrop.apk"
