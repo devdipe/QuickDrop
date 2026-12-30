@@ -34,11 +34,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnToggleOverlay: com.google.android.material.button.MaterialButton
     private lateinit var tvUpdateStatus: TextView
     private lateinit var progressUpdate: ProgressBar
-    private lateinit var btnCheckUpdate: Button
+    private lateinit var btnCheckUpdate: com.google.android.material.button.MaterialButton
 
     private var availableRelease: ReleaseInfo? = null
     private var downloadedApk: DownloadedApk? = null
     private var isUpdating = false
+    private var isCheckingUpdate = false
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -159,6 +160,21 @@ class MainActivity : AppCompatActivity() {
         checkForUpdates(silent = true)
     }
 
+    private fun setUpdateHighlight(highlighted: Boolean) {
+        if (highlighted) {
+            tvUpdateStatus.setTextColor(android.graphics.Color.parseColor("#A7F3D0"))
+            btnCheckUpdate.backgroundTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.parseColor("#F4F4F5"))
+            btnCheckUpdate.setTextColor(android.graphics.Color.parseColor("#0B0B0F"))
+            btnCheckUpdate.strokeWidth = 0
+        } else {
+            tvUpdateStatus.setTextColor(android.graphics.Color.parseColor("#A1A1AA"))
+            btnCheckUpdate.backgroundTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.parseColor("#23232D"))
+            btnCheckUpdate.setTextColor(android.graphics.Color.parseColor("#FAFAFA"))
+            btnCheckUpdate.strokeColor = android.content.res.ColorStateList.valueOf(android.graphics.Color.parseColor("#343442"))
+            btnCheckUpdate.strokeWidth = (resources.displayMetrics.density * 1f).toInt()
+        }
+    }
+
     private fun refreshDownloadedApkUi() {
         if (isUpdating) return
         val cached = AppUpdater.findDownloadedApk(this)
@@ -167,11 +183,13 @@ class MainActivity : AppCompatActivity() {
         if (cached != null && (release == null || AppUpdater.compareVersions(cached.versionName, release.versionName) >= 0)) {
             tvUpdateStatus.text = "Обновление v${cached.versionName} уже скачано"
             btnCheckUpdate.text = "Установить v${cached.versionName}"
+            setUpdateHighlight(true)
         }
     }
 
     private fun checkForUpdates(silent: Boolean) {
-        if (isUpdating) return
+        if (isUpdating || isCheckingUpdate) return
+        isCheckingUpdate = true
         val hasCached = AppUpdater.findDownloadedApk(this) != null
         if (!silent && !hasCached) {
             tvUpdateStatus.text = "Проверяю обновления…"
@@ -181,6 +199,8 @@ class MainActivity : AppCompatActivity() {
             val res = withContext(Dispatchers.IO) {
                 AppUpdater.checkLatest()
             }
+            Prefs.setLastUpdateCheckMs(this@MainActivity, System.currentTimeMillis())
+            isCheckingUpdate = false
             btnCheckUpdate.isEnabled = true
             when (res) {
                 is UpdateCheckResult.UpdateAvailable -> {
@@ -191,9 +211,10 @@ class MainActivity : AppCompatActivity() {
                         tvUpdateStatus.text = "Обновление v${cached.versionName} уже скачано"
                         btnCheckUpdate.text = "Установить v${cached.versionName}"
                     } else {
-                        tvUpdateStatus.text = "Доступна новая версия: ${res.release.tagName}"
+                        tvUpdateStatus.text = "● Доступна новая версия: ${res.release.tagName}"
                         btnCheckUpdate.text = "Скачать и установить ${res.release.tagName}"
                     }
+                    setUpdateHighlight(true)
                 }
                 is UpdateCheckResult.UpToDate -> {
                     availableRelease = null
@@ -201,6 +222,7 @@ class MainActivity : AppCompatActivity() {
                     AppUpdater.clearDownloadedApks(this@MainActivity)
                     tvUpdateStatus.text = "Установлена последняя версия (v${res.currentVersion})"
                     btnCheckUpdate.text = "Проверить обновления"
+                    setUpdateHighlight(false)
                 }
                 is UpdateCheckResult.Error -> {
                     val cached = AppUpdater.findDownloadedApk(this@MainActivity)
@@ -208,12 +230,14 @@ class MainActivity : AppCompatActivity() {
                     if (cached != null) {
                         tvUpdateStatus.text = "Обновление v${cached.versionName} уже скачано"
                         btnCheckUpdate.text = "Установить v${cached.versionName}"
+                        setUpdateHighlight(true)
                     } else {
                         availableRelease = null
                         if (!silent) {
                             tvUpdateStatus.text = res.message
                         }
                         btnCheckUpdate.text = "Проверить обновления"
+                        setUpdateHighlight(false)
                     }
                 }
             }
@@ -344,6 +368,11 @@ class MainActivity : AppCompatActivity() {
         updateOverlayToggleUi(OverlayService.isRunning)
         refreshLogsUi()
         refreshDownloadedApkUi()
+
+        val lastCheck = Prefs.getLastUpdateCheckMs(this)
+        if (!isUpdating && !isCheckingUpdate && (System.currentTimeMillis() - lastCheck) >= 5L * 60L * 1000L) {
+            checkForUpdates(silent = true)
+        }
     }
 
     override fun onDestroy() {

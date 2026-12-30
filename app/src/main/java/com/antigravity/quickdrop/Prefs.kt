@@ -21,6 +21,9 @@ object Prefs {
     private const val KEY_BUBBLE_COLLAPSED = "bubble_collapsed"
     private const val KEY_BUBBLE_DOCKED_RIGHT = "bubble_docked_right"
 
+    private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
+    private const val KEY_LAST_NOTIFIED_VERSION = "last_notified_version"
+
     fun getSaveUri(context: Context): Uri? {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .getString(KEY_SAVE_URI, null) ?: return null
@@ -101,6 +104,30 @@ object Prefs {
             .putInt(KEY_BUBBLE_Y, state.y)
             .putBoolean(KEY_BUBBLE_COLLAPSED, state.collapsed)
             .putBoolean(KEY_BUBBLE_DOCKED_RIGHT, state.dockedRight)
+            .apply()
+    }
+
+    fun getLastUpdateCheckMs(context: Context): Long {
+        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_LAST_UPDATE_CHECK_MS, 0L)
+    }
+
+    fun setLastUpdateCheckMs(context: Context, value: Long) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_UPDATE_CHECK_MS, value)
+            .apply()
+    }
+
+    fun getLastNotifiedVersion(context: Context): String? {
+        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LAST_NOTIFIED_VERSION, null)
+    }
+
+    fun setLastNotifiedVersion(context: Context, version: String) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LAST_NOTIFIED_VERSION, version)
             .apply()
     }
 }

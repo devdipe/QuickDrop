@@ -54,6 +54,9 @@ class OverlayService : Service() {
         private const val NOTIF_OVERLAY_ID = 1001
         private const val NOTIF_PROGRESS_ID = 1002
         private const val NOTIF_DONE_ID = 1003
+        private const val NOTIF_UPDATE_ID = 1004
+        private const val UPDATE_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
+        private const val UPDATE_MIN_GAP_MS = 30L * 60L * 1000L
 
         @Volatile
         var isRunning: Boolean = false
@@ -140,6 +143,7 @@ class OverlayService : Service() {
         setupDismissOverlay()
         setupOverlayView()
         startQueueWorker()
+        startPeriodicUpdateChecker()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -910,6 +914,49 @@ class OverlayService : Service() {
             .setAutoCancel(true)
             .build()
         nm.notify(NOTIF_DONE_ID, n)
+    }
+
+    private fun startPeriodicUpdateChecker() {
+        scope.launch {
+            delay(5000L)
+            while (isRunning) {
+                val now = System.currentTimeMillis()
+                val lastCheck = Prefs.getLastUpdateCheckMs(this@OverlayService)
+                if (now - lastCheck >= UPDATE_MIN_GAP_MS) {
+                    Prefs.setLastUpdateCheckMs(this@OverlayService, now)
+                    val res = try {
+                        AppUpdater.checkLatest()
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (res is UpdateCheckResult.UpdateAvailable) {
+                        val ver = res.release.versionName
+                        if (Prefs.getLastNotifiedVersion(this@OverlayService) != ver) {
+                            Prefs.setLastNotifiedVersion(this@OverlayService, ver)
+                            AppLogger.log("UPD", "new_version_found v$ver", this@OverlayService)
+                            notifyUpdateAvailable(res.release.tagName)
+                        }
+                    }
+                }
+                delay(UPDATE_CHECK_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun notifyUpdateAvailable(tagName: String) {
+        val openIntent = PendingIntent.getActivity(
+            this, 1, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val nm = getSystemService(NotificationManager::class.java)
+        val n = NotificationCompat.Builder(this, CHANNEL_DOWNLOAD)
+            .setSmallIcon(R.drawable.ic_bubble_main)
+            .setContentTitle("Доступно обновление QuickDrop $tagName")
+            .setContentText("Нажмите, чтобы скачать и установить поверх")
+            .setContentIntent(openIntent)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(NOTIF_UPDATE_ID, n)
     }
 
     private fun tryReadClipboardFromOverlay() {
