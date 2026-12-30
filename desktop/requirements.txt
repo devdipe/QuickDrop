@@ -1,0 +1,5 @@
+yt-dlp>=2025.1.1
+imageio-ffmpeg>=0.5.1
+requests>=2.32.0
+pystray>=0.19.5
+Pillow>=11.0.0
