@@ -484,25 +484,66 @@ object MediaDownloader {
         val user = match.groupValues[1].ifBlank { "i" }
         val id = match.groupValues[2]
 
-        // 1. Primary: FxTwitter API v2 (/2/status/<id>) — works reliably on NSFW, /video/1, and quotes
-        val v2Json = fetchText("https://api.fxtwitter.com/2/status/$id", "QuickDrop/${BuildConfig.VERSION_NAME}")
-        if (!v2Json.isNullOrBlank()) {
-            try {
-                val root = JSONObject(v2Json)
-                val status = root.optJSONObject("status") ?: root.optJSONObject("tweet")
-                if (status != null) {
-                    val items = extractXMediaFromStatus(status, depth)
-                    if (items.isNotEmpty()) {
-                        AppLogger.log("RESOLVE", "x_fx_v2 ok count=${items.size} id=$id")
-                        return items
+        // 1. Primary (parallel): FxTwitter API v2 + VxTwitter API.
+        //    Prefer FxTwitter v2 when it has media (preserves 4K/high-bitrate formats),
+        //    but if FxTwitter returns 404/tombstone, VxTwitter is already ready (~0.5s instead of ~6s).
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        val (fxItems, vxItems) = try {
+            val fxFuture = pool.submit<List<MediaItem>> {
+                val v2Json = fetchText("https://api.fxtwitter.com/2/status/$id", "QuickDrop/${BuildConfig.VERSION_NAME}", retries = 1)
+                if (!v2Json.isNullOrBlank()) {
+                    try {
+                        val root = JSONObject(v2Json)
+                        val status = root.optJSONObject("status") ?: root.optJSONObject("tweet")
+                        if (status != null) {
+                            return@submit extractXMediaFromStatus(status, depth)
+                        }
+                    } catch (_: Exception) {
                     }
                 }
-            } catch (_: Exception) {
+                emptyList()
             }
+            val vxFuture = pool.submit<List<MediaItem>> {
+                val vxJson = fetchText("https://api.vxtwitter.com/$user/status/$id", "QuickDrop/${BuildConfig.VERSION_NAME}", retries = 1)
+                if (!vxJson.isNullOrBlank()) {
+                    try {
+                        return@submit extractXMediaFromVxJson(vxJson, depth)
+                    } catch (_: Exception) {
+                    }
+                }
+                emptyList()
+            }
+            val fxRes = try {
+                fxFuture.get(15, java.util.concurrent.TimeUnit.SECONDS)
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (fxRes.isNotEmpty()) {
+                vxFuture.cancel(true)
+                Pair(fxRes, emptyList())
+            } else {
+                val vxRes = try {
+                    vxFuture.get(15, java.util.concurrent.TimeUnit.SECONDS)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                Pair(emptyList(), vxRes)
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        if (fxItems.isNotEmpty()) {
+            AppLogger.log("RESOLVE", "x_fx_v2 ok count=${fxItems.size} id=$id")
+            return fxItems
+        }
+        if (vxItems.isNotEmpty()) {
+            AppLogger.log("RESOLVE", "x_vx ok count=${vxItems.size} id=$id")
+            return vxItems
         }
 
         // 2. Fallback: FxTwitter API v1 (/<user>/status/<id>)
-        val v1Json = fetchText("https://api.fxtwitter.com/$user/status/$id", "QuickDrop/${BuildConfig.VERSION_NAME}")
+        val v1Json = fetchText("https://api.fxtwitter.com/$user/status/$id", "QuickDrop/${BuildConfig.VERSION_NAME}", retries = 1)
         if (!v1Json.isNullOrBlank()) {
             try {
                 val root = JSONObject(v1Json)
@@ -518,19 +559,15 @@ object MediaDownloader {
             }
         }
 
-        // 3. Fallback: VxTwitter API (handles posts where FxTwitter returns tombstone/404)
-        val vxEndpoints = listOf(
-            "https://api.vxtwitter.com/$user/status/$id",
-            "https://api.vxtwitter.com/i/status/$id"
-        ).distinct()
-        for (vxUrl in vxEndpoints) {
-            val vxJson = fetchText(vxUrl, "QuickDrop/${BuildConfig.VERSION_NAME}")
-            if (!vxJson.isNullOrBlank()) {
+        // 3. Fallback: VxTwitter /i/status/<id> (when username differs or renamed)
+        if (!user.equals("i", ignoreCase = true)) {
+            val vxAltJson = fetchText("https://api.vxtwitter.com/i/status/$id", "QuickDrop/${BuildConfig.VERSION_NAME}", retries = 1)
+            if (!vxAltJson.isNullOrBlank()) {
                 try {
-                    val vxItems = extractXMediaFromVxJson(vxJson, depth)
-                    if (vxItems.isNotEmpty()) {
-                        AppLogger.log("RESOLVE", "x_vx ok count=${vxItems.size} id=$id")
-                        return vxItems
+                    val vxAltItems = extractXMediaFromVxJson(vxAltJson, depth)
+                    if (vxAltItems.isNotEmpty()) {
+                        AppLogger.log("RESOLVE", "x_vx_i ok count=${vxAltItems.size} id=$id")
+                        return vxAltItems
                     }
                 } catch (_: Exception) {
                 }
@@ -538,7 +575,7 @@ object MediaDownloader {
         }
 
         // 4. Fallback: FxTwitter HTML embed page (Discordbot UA)
-        val html = fetchText("https://fxtwitter.com/$user/status/$id", "Discordbot/2.0")
+        val html = fetchText("https://fxtwitter.com/$user/status/$id", "Discordbot/2.0", retries = 1)
         if (!html.isNullOrBlank()) {
             val extracted = extractXMediaFromHtml(html)
             if (extracted.isNotEmpty()) {

@@ -9,6 +9,7 @@ import android.app.Service
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Handler
@@ -113,6 +114,8 @@ class OverlayService : Service() {
     private var dragSlopPx = 0
     private var dismissRadiusPx = 0
     private var minY = 0
+    private var lastScreenW = 0
+    private var lastScreenH = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -360,19 +363,12 @@ class OverlayService : Service() {
             tvProgressBelow.visibility = View.GONE
             tvProgressSide.visibility = View.VISIBLE
             arrangeSideBadgeForEdge(dockedRight)
-            // Keep edge arrow flush against the screen edge
-            val screenW = resources.displayMetrics.widthPixels
-            if (dockedRight) {
-                tvProgressSide.measure(
-                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-                )
-                val sideLp = tvProgressSide.layoutParams as LinearLayout.LayoutParams
-                val totalW = tabWidthPx + tvProgressSide.measuredWidth + sideLp.marginStart + sideLp.marginEnd
-                params.x = (screenW - totalW).coerceAtLeast(0)
+            params.gravity = if (dockedRight) {
+                Gravity.TOP or Gravity.END
             } else {
-                params.x = 0
+                Gravity.TOP or Gravity.START
             }
+            params.x = 0
         } else {
             tvProgressSide.visibility = View.GONE
             tvProgressBelow.visibility = View.VISIBLE
@@ -461,9 +457,11 @@ class OverlayService : Service() {
         val btnPaste = view.findViewById<ImageButton>(R.id.btnPaste)
         val btnFolder = view.findViewById<ImageButton>(R.id.btnFolder)
 
-        val metrics = resources.displayMetrics
-        val defaultY = metrics.heightPixels / 3
-        val defaultX = (metrics.widthPixels - bubbleSizePx - dp(10)).coerceAtLeast(0)
+        val (screenW, screenH) = currentScreenSize()
+        lastScreenW = screenW
+        lastScreenH = screenH
+        val defaultY = screenH / 3
+        val defaultX = (screenW - bubbleSizePx - dp(10)).coerceAtLeast(0)
         val saved = Prefs.getBubbleState(this, defaultX, defaultY)
 
         anchorX = clampBubbleX(saved.x)
@@ -551,7 +549,7 @@ class OverlayService : Service() {
                         bubbleIcon.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         stopSelf()
                     } else {
-                        val screenW = resources.displayMetrics.widthPixels
+                        val screenW = currentScreenSize().first
                         when {
                             anchorX <= edgeSnapPx -> {
                                 dockedRight = false
@@ -603,6 +601,7 @@ class OverlayService : Service() {
                         if (pulledAway && !poppedToBubble) {
                             poppedToBubble = true
                             mode = Mode.BUBBLE
+                            params.gravity = Gravity.TOP or Gravity.START
                             bubbleContainer.visibility = View.VISIBLE
                             edgeTab.visibility = View.GONE
                             expandedPanel.visibility = View.GONE
@@ -610,6 +609,7 @@ class OverlayService : Service() {
                         }
 
                         if (poppedToBubble) {
+                            params.gravity = Gravity.TOP or Gravity.START
                             anchorX = clampBubbleX(event.rawX.toInt() - bubbleSizePx / 2)
                             anchorY = clampY(event.rawY.toInt() - bubbleSizePx / 2, bubbleSizePx)
                             params.x = anchorX
@@ -627,7 +627,7 @@ class OverlayService : Service() {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     showDismissZone(false)
                     if (!moved) {
-                        val screenW = resources.displayMetrics.widthPixels
+                        val screenW = currentScreenSize().first
                         anchorX = if (dockedRight) {
                             (screenW - bubbleSizePx - dp(12)).coerceAtLeast(0)
                         } else {
@@ -639,7 +639,7 @@ class OverlayService : Service() {
                         edgeTab.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         stopSelf()
                     } else if (poppedToBubble) {
-                        val screenW = resources.displayMetrics.widthPixels
+                        val screenW = currentScreenSize().first
                         when {
                             anchorX <= edgeSnapPx -> {
                                 dockedRight = false
@@ -665,7 +665,7 @@ class OverlayService : Service() {
 
     private fun applyMode(newMode: Mode, persist: Boolean) {
         mode = newMode
-        val screenW = resources.displayMetrics.widthPixels
+        val screenW = currentScreenSize().first
 
         when (newMode) {
             Mode.COLLAPSED -> {
@@ -675,12 +675,13 @@ class OverlayService : Service() {
                 if (dockedRight) {
                     edgeTab.setBackgroundResource(R.drawable.bg_edge_tab_right)
                     edgeTab.setImageResource(R.drawable.ic_chevron_left)
-                    params.x = (screenW - tabWidthPx).coerceAtLeast(0)
+                    params.gravity = Gravity.TOP or Gravity.END
                 } else {
                     edgeTab.setBackgroundResource(R.drawable.bg_edge_tab_left)
                     edgeTab.setImageResource(R.drawable.ic_chevron_right)
-                    params.x = 0
+                    params.gravity = Gravity.TOP or Gravity.START
                 }
+                params.x = 0
                 anchorY = clampY(anchorY, tabHeightPx)
                 params.y = anchorY
             }
@@ -688,6 +689,7 @@ class OverlayService : Service() {
                 expandedPanel.visibility = View.GONE
                 edgeTab.visibility = View.GONE
                 bubbleContainer.visibility = View.VISIBLE
+                params.gravity = Gravity.TOP or Gravity.START
                 anchorX = clampBubbleX(anchorX)
                 anchorY = clampY(anchorY, bubbleSizePx)
                 params.x = anchorX
@@ -697,6 +699,7 @@ class OverlayService : Service() {
                 edgeTab.visibility = View.GONE
                 bubbleContainer.visibility = View.VISIBLE
                 expandedPanel.visibility = View.VISIBLE
+                params.gravity = Gravity.TOP or Gravity.START
 
                 val openLeft = (anchorX + bubbleSizePx / 2) >= screenW / 2
                 arrangePanelForSide(openLeft)
@@ -806,13 +809,48 @@ class OverlayService : Service() {
         }
     }
 
+    private fun currentScreenSize(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            Pair(bounds.width(), bounds.height())
+        } else {
+            val dm = resources.displayMetrics
+            Pair(dm.widthPixels, dm.heightPixels)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        repositionForCurrentScreen()
+        // Some OEMs (OnePlus/ColorOS/MIUI) finalize WindowMetrics one frame after onConfigurationChanged
+        mainHandler.postDelayed({ repositionForCurrentScreen() }, 90L)
+    }
+
+    private fun repositionForCurrentScreen() {
+        if (!isRunning || overlayView == null) return
+        val (newW, newH) = currentScreenSize()
+        if (newW <= 0 || newH <= 0) return
+
+        val oldW = lastScreenW
+        val oldH = lastScreenH
+        if (oldH > 0 && newH != oldH) {
+            anchorY = ((anchorY.toLong() * newH) / oldH).toInt()
+        }
+        if (oldW > 0 && newW != oldW) {
+            anchorX = ((anchorX.toLong() * newW) / oldW).toInt()
+        }
+        lastScreenW = newW
+        lastScreenH = newH
+        applyMode(mode, persist = false)
+    }
+
     private fun clampBubbleX(x: Int): Int {
-        val maxX = (resources.displayMetrics.widthPixels - bubbleSizePx).coerceAtLeast(0)
+        val maxX = (currentScreenSize().first - bubbleSizePx).coerceAtLeast(0)
         return x.coerceIn(0, maxX)
     }
 
     private fun clampY(y: Int, viewHeight: Int): Int {
-        val maxY = (resources.displayMetrics.heightPixels - viewHeight - dp(12)).coerceAtLeast(minY)
+        val maxY = (currentScreenSize().second - viewHeight - dp(12)).coerceAtLeast(minY)
         return y.coerceIn(minY, maxY)
     }
 
