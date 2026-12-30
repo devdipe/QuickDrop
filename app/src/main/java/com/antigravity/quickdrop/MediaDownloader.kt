@@ -520,14 +520,14 @@ object MediaDownloader {
             }
             if (fxRes.isNotEmpty()) {
                 vxFuture.cancel(true)
-                Pair(fxRes, emptyList())
+                Pair(fxRes, emptyList<MediaItem>())
             } else {
                 val vxRes = try {
                     vxFuture.get(15, java.util.concurrent.TimeUnit.SECONDS)
                 } catch (_: Exception) {
                     emptyList()
                 }
-                Pair(emptyList(), vxRes)
+                Pair(emptyList<MediaItem>(), vxRes)
             }
         } finally {
             pool.shutdownNow()
