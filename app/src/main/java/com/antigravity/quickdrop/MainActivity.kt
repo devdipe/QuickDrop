@@ -345,7 +345,7 @@ class MainActivity : AppCompatActivity() {
         tvFolderStatus.text = when {
             uri == null -> "Папка сохранения: не выбрана (спросим при первой вставке)"
             Prefs.hasUsableSaveAccess(this, uri) -> "Папка: ${Prefs.formatFolderLabel(uri)} ✓"
-            else -> "Доступ к папке «${Prefs.formatFolderLabel(uri)}» сброшен — нажмите «Папка сохранения»"
+            else -> "Доступ к папке «${Prefs.formatFolderLabel(uri)}» сброшен — нажмите «Папка»"
         }
 
         val canOverlay = Settings.canDrawOverlays(this)
