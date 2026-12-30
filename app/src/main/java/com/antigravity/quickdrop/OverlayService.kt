@@ -118,7 +118,9 @@ class OverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        AppLogger.init(this)
         isRunning = true
+        AppLogger.log("SVC", "OverlayService created", this)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
         bubbleSizePx = dp(48)
@@ -217,6 +219,8 @@ class OverlayService : Service() {
                     }
                 }
 
+                val startMs = System.currentTimeMillis()
+                AppLogger.log("QUEUE", "start gen=$activeGen url=${AppLogger.sanitizeUrl(url)}", this@OverlayService)
                 val result = MediaDownloader.download(
                     context = this@OverlayService,
                     inputUrl = url,
@@ -236,10 +240,12 @@ class OverlayService : Service() {
                         }
                     }
                 }
+                val elapsedMs = System.currentTimeMillis() - startMs
 
                 val left = pendingCount.decrementAndGet().coerceAtLeast(0)
                 when (result) {
                     is DownloadResult.Success -> {
+                        AppLogger.log("QUEUE", "ok count=${result.count} q=${result.qualityLabel.ifBlank { "-" }} ${elapsedMs}ms", this@OverlayService)
                         batchDone.incrementAndGet()
                         val qualitySuffix = if (result.qualityLabel.isNotBlank()) " (${result.qualityLabel})" else ""
                         val msg = if (result.count == 1) {
@@ -257,6 +263,7 @@ class OverlayService : Service() {
                         }
                     }
                     is DownloadResult.FolderAccessLost -> {
+                        AppLogger.log("SAF", "access_lost ${elapsedMs}ms: ${result.message}", this@OverlayService)
                         batchFailed.incrementAndGet()
                         Prefs.setPendingUrl(this@OverlayService, url)
                         withContext(Dispatchers.Main) {
@@ -270,6 +277,7 @@ class OverlayService : Service() {
                         }
                     }
                     is DownloadResult.Error -> {
+                        AppLogger.log("ERR", "dl_failed ${elapsedMs}ms: ${result.message}", this@OverlayService)
                         batchFailed.incrementAndGet()
                         withContext(Dispatchers.Main) {
                             Toast.makeText(this@OverlayService, result.message, Toast.LENGTH_LONG).show()
@@ -867,12 +875,17 @@ class OverlayService : Service() {
     }
 
     private fun tryReadClipboardFromOverlay() {
-        if (isReadingClipboard) return
+        if (isReadingClipboard) {
+            AppLogger.log("CLIP", "ignored_already_reading", this)
+            return
+        }
         val view = overlayView ?: return
+        val tapStartMs = System.currentTimeMillis()
 
         // Fast path: clipboard might already be readable (e.g. Android < 10 or app focused)
         val immediateText = readClipboardText()
         if (!immediateText.isNullOrBlank()) {
+            AppLogger.log("CLIP", "overlay_immediate len=${immediateText.length}", this)
             handlePastedText(immediateText)
             return
         }
@@ -891,7 +904,19 @@ class OverlayService : Service() {
             }
 
             val hasFocus = view.hasWindowFocus()
+            val hasClip = try {
+                (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).hasPrimaryClip()
+            } catch (_: Exception) {
+                false
+            }
             val text = readClipboardText()
+            val elapsed = System.currentTimeMillis() - tapStartMs
+
+            AppLogger.log(
+                "CLIP",
+                "try=$attempt focus=$hasFocus hasClip=$hasClip len=${text?.length ?: -1} ${elapsed}ms",
+                this
+            )
 
             if (text.isNullOrBlank() && attempt < 3) {
                 val nextDelay = 70L + (attempt + 1) * 30L
@@ -902,8 +927,14 @@ class OverlayService : Service() {
             try {
                 when {
                     !text.isNullOrBlank() -> handlePastedText(text)
-                    hasFocus -> Toast.makeText(this, "В буфере обмена нет ссылки", Toast.LENGTH_SHORT).show()
-                    else -> launchPasteFallback()
+                    hasFocus -> {
+                        AppLogger.log("CLIP", "empty_with_focus ${elapsed}ms", this)
+                        Toast.makeText(this, "В буфере обмена нет ссылки", Toast.LENGTH_SHORT).show()
+                    }
+                    else -> {
+                        AppLogger.log("CLIP", "fallback_activity ${elapsed}ms", this)
+                        launchPasteFallback()
+                    }
                 }
             } finally {
                 params.flags = (params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) and
@@ -930,8 +961,10 @@ class OverlayService : Service() {
     private fun handlePastedText(rawText: String) {
         val url = PasteActionActivity.extractFirstUrl(rawText)
         if (url.isNullOrBlank()) {
+            AppLogger.log("CLIP", "no_url_in_text len=${rawText.length}", this)
             Toast.makeText(this, "В буфере обмена нет ссылки", Toast.LENGTH_SHORT).show()
         } else {
+            AppLogger.log("CLIP", "url_ok ${AppLogger.sanitizeUrl(url)}", this)
             enqueueDownload(url)
         }
     }

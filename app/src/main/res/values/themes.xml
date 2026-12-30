@@ -1,10 +1,13 @@
 <resources>
     <style name="Theme.QuickDrop" parent="Theme.Material3.Dark.NoActionBar">
-        <item name="colorPrimary">#71717A</item>
-        <item name="colorSecondary">#52525B</item>
-        <item name="android:windowBackground">#09090B</item>
-        <item name="android:statusBarColor">#09090B</item>
-        <item name="android:navigationBarColor">#09090B</item>
+        <item name="colorPrimary">#E4E4E7</item>
+        <item name="colorOnPrimary">#0B0B0F</item>
+        <item name="colorSecondary">#A1A1AA</item>
+        <item name="colorSurface">#14141A</item>
+        <item name="colorOnSurface">#F4F4F5</item>
+        <item name="android:windowBackground">#0B0B0F</item>
+        <item name="android:statusBarColor">#0B0B0F</item>
+        <item name="android:navigationBarColor">#0B0B0F</item>
     </style>
 
     <style name="Theme.QuickDrop.Translucent" parent="Theme.Material3.Dark.NoActionBar">

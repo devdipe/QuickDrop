@@ -492,7 +492,10 @@ object MediaDownloader {
                 val status = root.optJSONObject("status") ?: root.optJSONObject("tweet")
                 if (status != null) {
                     val items = extractXMediaFromStatus(status, depth)
-                    if (items.isNotEmpty()) return items
+                    if (items.isNotEmpty()) {
+                        AppLogger.log("RESOLVE", "x_fx_v2 ok count=${items.size} id=$id")
+                        return items
+                    }
                 }
             } catch (_: Exception) {
             }
@@ -506,17 +509,116 @@ object MediaDownloader {
                 val tweet = root.optJSONObject("tweet") ?: root.optJSONObject("status")
                 if (tweet != null) {
                     val items = extractXMediaFromStatus(tweet, depth)
-                    if (items.isNotEmpty()) return items
+                    if (items.isNotEmpty()) {
+                        AppLogger.log("RESOLVE", "x_fx_v1 ok count=${items.size} id=$id")
+                        return items
+                    }
                 }
             } catch (_: Exception) {
             }
         }
 
-        // 3. Fallback: FxTwitter HTML embed page (Discordbot UA)
+        // 3. Fallback: VxTwitter API (handles posts where FxTwitter returns tombstone/404)
+        val vxEndpoints = listOf(
+            "https://api.vxtwitter.com/$user/status/$id",
+            "https://api.vxtwitter.com/i/status/$id"
+        ).distinct()
+        for (vxUrl in vxEndpoints) {
+            val vxJson = fetchText(vxUrl, "QuickDrop/${BuildConfig.VERSION_NAME}")
+            if (!vxJson.isNullOrBlank()) {
+                try {
+                    val vxItems = extractXMediaFromVxJson(vxJson, depth)
+                    if (vxItems.isNotEmpty()) {
+                        AppLogger.log("RESOLVE", "x_vx ok count=${vxItems.size} id=$id")
+                        return vxItems
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        // 4. Fallback: FxTwitter HTML embed page (Discordbot UA)
         val html = fetchText("https://fxtwitter.com/$user/status/$id", "Discordbot/2.0")
         if (!html.isNullOrBlank()) {
             val extracted = extractXMediaFromHtml(html)
-            if (extracted.isNotEmpty()) return extracted
+            if (extracted.isNotEmpty()) {
+                AppLogger.log("RESOLVE", "x_fx_html ok count=${extracted.size} id=$id")
+                return extracted
+            }
+        }
+
+        AppLogger.log("RESOLVE", "x_empty id=$id")
+        return emptyList()
+    }
+
+    private fun extractXMediaFromVxJson(jsonStr: String, depth: Int): List<MediaItem> {
+        val root = JSONObject(jsonStr)
+        val result = mutableListOf<MediaItem>()
+
+        val extended = root.optJSONArray("media_extended")
+        if (extended != null && extended.length() > 0) {
+            for (i in 0 until extended.length()) {
+                val m = extended.optJSONObject(i) ?: continue
+                val type = m.optString("type").lowercase()
+                val rawMediaUrl = m.optString("url")
+                if (rawMediaUrl.isBlank()) continue
+                val isVideo = type == "video" || type == "gif"
+                val finalUrl = if (!isVideo) upgradeTwitterImageUrl(rawMediaUrl) else rawMediaUrl
+                val ext = if (isVideo) "mp4" else guessExt(finalUrl, "jpg")
+                val sizeObj = m.optJSONObject("size")
+                val w = sizeObj?.optInt("width", 0) ?: 0
+                val h = sizeObj?.optInt("height", 0) ?: 0
+                val qualityLabel = if (isVideo) {
+                    val dimMatch = Regex("/(\\d{2,4})x(\\d{2,4})/").find(finalUrl)
+                    if (dimMatch != null) {
+                        val dw = dimMatch.groupValues[1].toIntOrNull() ?: 0
+                        val dh = dimMatch.groupValues[2].toIntOrNull() ?: 0
+                        if (dw > 0 && dh > 0) "${minOf(dw, dh)}p" else ""
+                    } else if (w > 0 && h > 0) {
+                        "${minOf(w, h)}p"
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                }
+                result.add(
+                    buildItem(
+                        url = finalUrl,
+                        ext = ext,
+                        detectExtFromContentType = !isVideo,
+                        qualityLabel = qualityLabel
+                    )
+                )
+            }
+            if (result.isNotEmpty()) return result
+        }
+
+        val mediaUrls = root.optJSONArray("mediaURLs")
+        if (mediaUrls != null && mediaUrls.length() > 0) {
+            for (i in 0 until mediaUrls.length()) {
+                val rawMediaUrl = mediaUrls.optString(i)
+                if (rawMediaUrl.isBlank()) continue
+                val isVideo = rawMediaUrl.contains("video.twimg.com", ignoreCase = true) ||
+                    rawMediaUrl.substringBefore('?').endsWith(".mp4", ignoreCase = true)
+                val finalUrl = if (!isVideo) upgradeTwitterImageUrl(rawMediaUrl) else rawMediaUrl
+                val ext = if (isVideo) "mp4" else guessExt(finalUrl, "jpg")
+                result.add(buildItem(finalUrl, ext, detectExtFromContentType = !isVideo))
+            }
+            if (result.isNotEmpty()) return result
+        }
+
+        if (depth < 2) {
+            val qrt = root.optJSONObject("qrt")
+            if (qrt != null) {
+                val nested = extractXMediaFromVxJson(qrt.toString(), depth + 1)
+                if (nested.isNotEmpty()) return nested
+            }
+            val qrtUrl = if (!root.isNull("qrtURL")) root.optString("qrtURL") else ""
+            if (qrtUrl.isNotBlank() && qrtUrl.contains("/status/")) {
+                val nested = resolveX(qrtUrl, depth + 1)
+                if (nested.isNotEmpty()) return nested
+            }
         }
 
         return emptyList()
@@ -1413,6 +1515,7 @@ object MediaDownloader {
 
     private fun fetchText(url: String, userAgent: String = USER_AGENT, retries: Int = 2): String? {
         val maxAttempts = retries.coerceAtLeast(1)
+        val safeUrl = AppLogger.sanitizeUrl(url)
         for (attempt in 1..maxAttempts) {
             val req = Request.Builder()
                 .url(url)
@@ -1421,6 +1524,7 @@ object MediaDownloader {
             try {
                 client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
+                        AppLogger.log("HTTP", "$safeUrl code=${resp.code} try=$attempt/$maxAttempts")
                         if (isRetryableStatus(resp.code) && attempt < maxAttempts) {
                             sleepBackoff(attempt)
                             return@use
@@ -1429,12 +1533,15 @@ object MediaDownloader {
                     }
                     val body = resp.body?.string()
                     if (!body.isNullOrBlank()) return body
+                    AppLogger.log("HTTP", "$safeUrl empty_body try=$attempt/$maxAttempts")
                 }
-            } catch (_: java.io.IOException) {
+            } catch (e: java.io.IOException) {
+                AppLogger.log("HTTP", "$safeUrl io=${e.javaClass.simpleName} try=$attempt/$maxAttempts")
                 if (attempt < maxAttempts) {
                     sleepBackoff(attempt)
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                AppLogger.log("HTTP", "$safeUrl err=${e.javaClass.simpleName}")
                 return null
             }
         }

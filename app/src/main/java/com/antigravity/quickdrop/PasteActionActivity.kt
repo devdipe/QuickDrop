@@ -41,10 +41,11 @@ class PasteActionActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        AppLogger.log("CLIP_ACT", "focus=$hasFocus handled=$handled", this)
         if (hasFocus && !handled) {
             handled = true
             mainHandler.removeCallbacksAndMessages(null)
-            readClipboardAndProceed()
+            readClipboardAndProceed("focus")
         }
     }
 
@@ -63,7 +64,9 @@ class PasteActionActivity : AppCompatActivity() {
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLogger.init(this)
         overridePendingTransition(0, 0)
+        AppLogger.log("CLIP_ACT", "created", this)
     }
 
     @Suppress("DEPRECATION")
@@ -72,9 +75,18 @@ class PasteActionActivity : AppCompatActivity() {
         overridePendingTransition(0, 0)
     }
 
-    private fun readClipboardAndProceed() {
+    private fun readClipboardAndProceed(source: String = "fallback") {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clip = clipboard.primaryClip
+        val hasClip = try {
+            clipboard.hasPrimaryClip()
+        } catch (_: Exception) {
+            false
+        }
+        val clip = try {
+            clipboard.primaryClip
+        } catch (_: Exception) {
+            null
+        }
         val rawText = if (clip != null && clip.itemCount > 0) {
             clip.getItemAt(0).coerceToText(this)?.toString()?.trim()
         } else {
@@ -82,6 +94,11 @@ class PasteActionActivity : AppCompatActivity() {
         }
 
         val url = extractFirstUrl(rawText)
+        AppLogger.log(
+            "CLIP_ACT",
+            "src=$source hasFocus=${hasWindowFocus()} hasClip=$hasClip len=${rawText?.length ?: -1} url=${if (url != null) AppLogger.sanitizeUrl(url) else "none"}",
+            this
+        )
         if (url.isNullOrBlank()) {
             Toast.makeText(this, "В буфере обмена нет ссылки", Toast.LENGTH_SHORT).show()
             finishNoAnim()
@@ -97,6 +114,7 @@ class PasteActionActivity : AppCompatActivity() {
             } else {
                 "Выберите папку для сохранения"
             }
+            AppLogger.log("SAF", "missing_access_from_paste hadUri=${rawUri != null}", this)
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             startActivity(Intent(this, FolderPickerActivity::class.java))
             finishNoAnim()

@@ -27,7 +27,11 @@ class MainActivity : AppCompatActivity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private lateinit var tvFolderStatus: TextView
-    private lateinit var btnToggleOverlay: Button
+    private lateinit var tvOverlayStateChip: TextView
+    private lateinit var tvOverlayPermChip: TextView
+    private lateinit var tvLogsCountChip: TextView
+    private lateinit var tvLogsPreview: TextView
+    private lateinit var btnToggleOverlay: com.google.android.material.button.MaterialButton
     private lateinit var tvUpdateStatus: TextView
     private lateinit var progressUpdate: ProgressBar
     private lateinit var btnCheckUpdate: Button
@@ -42,11 +46,19 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLogger.init(this)
         setContentView(R.layout.activity_main)
 
-        findViewById<TextView>(R.id.tvAppTitle).text = "QuickDrop v${BuildConfig.VERSION_NAME}"
+        findViewById<TextView>(R.id.tvAppTitle).text = "QuickDrop"
+        findViewById<TextView>(R.id.tvVersionBadge).text = "v${BuildConfig.VERSION_NAME}"
 
         tvFolderStatus = findViewById(R.id.tvFolderStatus)
+        tvOverlayStateChip = findViewById(R.id.tvOverlayStateChip)
+        tvOverlayPermChip = findViewById(R.id.tvOverlayPermChip)
+        tvLogsCountChip = findViewById(R.id.tvLogsCountChip)
+        tvLogsPreview = findViewById(R.id.tvLogsPreview)
+        tvLogsPreview.movementMethod = android.text.method.ScrollingMovementMethod()
+
         val btnPickFolder = findViewById<Button>(R.id.btnPickFolder)
         val btnOverlayPerm = findViewById<Button>(R.id.btnOverlayPerm)
         btnToggleOverlay = findViewById(R.id.btnToggleOverlay)
@@ -54,6 +66,10 @@ class MainActivity : AppCompatActivity() {
         tvUpdateStatus = findViewById(R.id.tvUpdateStatus)
         progressUpdate = findViewById(R.id.progressUpdate)
         btnCheckUpdate = findViewById(R.id.btnCheckUpdate)
+
+        val btnCopyLogs = findViewById<Button>(R.id.btnCopyLogs)
+        val btnSendLogsGitHub = findViewById<Button>(R.id.btnSendLogsGitHub)
+        val btnClearLogs = findViewById<Button>(R.id.btnClearLogs)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -94,14 +110,44 @@ class MainActivity : AppCompatActivity() {
                 startService(Intent(this, OverlayService::class.java).apply {
                     action = OverlayService.ACTION_STOP
                 })
-                btnToggleOverlay.text = "Запустить иконку поверх экрана"
+                AppLogger.log("SVC", "overlay stop requested", this)
+                updateOverlayToggleUi(running = false)
+                refreshLogsUi()
             } else {
                 startForegroundService(Intent(this, OverlayService::class.java).apply {
                     action = OverlayService.ACTION_START
                 })
-                btnToggleOverlay.text = "Остановить иконку поверх экрана"
+                AppLogger.log("SVC", "overlay start requested", this)
+                updateOverlayToggleUi(running = true)
                 moveTaskToBack(true)
             }
+        }
+
+        btnCopyLogs.setOnClickListener {
+            val ok = AppLogger.copyReportToClipboard(this)
+            Toast.makeText(
+                this,
+                if (ok) "Безопасные логи скопированы" else "Не удалось скопировать логи",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        btnSendLogsGitHub.setOnClickListener {
+            val ok = AppLogger.openGitHubIssue(this)
+            if (!ok) {
+                AppLogger.copyReportToClipboard(this)
+                Toast.makeText(
+                    this,
+                    "Браузер не найден — логи скопированы в буфер",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+
+        btnClearLogs.setOnClickListener {
+            AppLogger.clear(this)
+            refreshLogsUi()
+            Toast.makeText(this, "Логи очищены", Toast.LENGTH_SHORT).show()
         }
 
         btnCheckUpdate.setOnClickListener {
@@ -268,19 +314,48 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateOverlayToggleUi(running: Boolean) {
+        if (running) {
+            btnToggleOverlay.text = "Остановить иконку поверх экрана"
+            btnToggleOverlay.backgroundTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.parseColor("#272732"))
+            btnToggleOverlay.setTextColor(android.graphics.Color.parseColor("#FAFAFA"))
+            btnToggleOverlay.strokeColor = android.content.res.ColorStateList.valueOf(android.graphics.Color.parseColor("#444456"))
+            btnToggleOverlay.strokeWidth = (resources.displayMetrics.density * 1f).toInt()
+            tvOverlayStateChip.text = "● Оверлей: вкл"
+            tvOverlayStateChip.setTextColor(android.graphics.Color.parseColor("#A7F3D0"))
+        } else {
+            btnToggleOverlay.text = "Запустить иконку поверх экрана"
+            btnToggleOverlay.backgroundTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.parseColor("#F4F4F5"))
+            btnToggleOverlay.setTextColor(android.graphics.Color.parseColor("#0B0B0F"))
+            btnToggleOverlay.strokeWidth = 0
+            tvOverlayStateChip.text = "● Оверлей: выкл"
+            tvOverlayStateChip.setTextColor(android.graphics.Color.parseColor("#8A8A98"))
+        }
+    }
+
+    private fun refreshLogsUi() {
+        val count = AppLogger.lineCount(this)
+        tvLogsCountChip.text = "Логи: $count"
+        tvLogsPreview.text = AppLogger.preview(this, maxLines = 18)
+    }
+
     override fun onResume() {
         super.onResume()
         val uri = Prefs.getSaveUri(this)
         tvFolderStatus.text = when {
             uri == null -> "Папка сохранения: не выбрана (спросим при первой вставке)"
             Prefs.hasUsableSaveAccess(this, uri) -> "Папка: ${Prefs.formatFolderLabel(uri)} ✓"
-            else -> "Доступ к папке «${Prefs.formatFolderLabel(uri)}» сброшен — нажмите «Выбрать папку сохранения»"
+            else -> "Доступ к папке «${Prefs.formatFolderLabel(uri)}» сброшен — нажмите «Папка сохранения»"
         }
-        btnToggleOverlay.text = if (OverlayService.isRunning) {
-            "Остановить иконку поверх экрана"
-        } else {
-            "Запустить иконку поверх экрана"
-        }
+
+        val canOverlay = Settings.canDrawOverlays(this)
+        tvOverlayPermChip.text = if (canOverlay) "● Поверх окон: да" else "● Поверх окон: нет"
+        tvOverlayPermChip.setTextColor(
+            android.graphics.Color.parseColor(if (canOverlay) "#A7F3D0" else "#FCA5A5")
+        )
+
+        updateOverlayToggleUi(OverlayService.isRunning)
+        refreshLogsUi()
         refreshDownloadedApkUi()
     }
 

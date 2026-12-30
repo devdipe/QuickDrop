@@ -54,6 +54,7 @@ class FolderPickerActivity : AppCompatActivity() {
             Prefs.setSaveUri(this, uri)
 
             val label = Prefs.formatFolderLabel(uri)
+            AppLogger.log("SAF", "picked persisted=$persisted label=${label.take(36)}", this)
             val msg = if (persisted) {
                 "Папка сохранения: $label"
             } else {
@@ -75,6 +76,7 @@ class FolderPickerActivity : AppCompatActivity() {
             }
             setResult(Activity.RESULT_OK)
         } else {
+            AppLogger.log("SAF", "picker cancelled", this)
             Prefs.consumePendingUrl(this)
             Toast.makeText(this, "Выбор папки отменён", Toast.LENGTH_SHORT).show()
             setResult(Activity.RESULT_CANCELED)
@@ -84,6 +86,7 @@ class FolderPickerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLogger.init(this)
         if (savedInstanceState == null) {
             openTreeLauncher.launch(Prefs.getSaveUri(this))
         }
