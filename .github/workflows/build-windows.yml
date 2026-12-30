@@ -1,0 +1,79 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: desktop/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r desktop/requirements.txt pyinstaller
+
+      - name: Syntax check
+        run: python -m compileall -q desktop
+
+      - name: Generate icon and read version
+        id: meta
+        shell: pwsh
+        run: |
+          python -c "import sys; sys.path.insert(0, 'desktop'); from quickdrop.icons import save_ico; save_ico('desktop/quickdrop.ico')"
+          $ver = python -c "import sys; sys.path.insert(0, 'desktop'); from quickdrop import APP_VERSION; print(APP_VERSION)"
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "tag=windows-v$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Build Standalone EXE with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed `
+            --name QuickDrop-Windows `
+            --icon desktop/quickdrop.ico `
+            --paths desktop `
+            --collect-all imageio_ffmpeg `
+            --collect-submodules yt_dlp `
+            --hidden-import pystray._win32 `
+            --hidden-import PIL._tkinter_finder `
+            desktop/main.py
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuickDrop-Windows-v${{ steps.meta.outputs.version }}
+          path: dist/QuickDrop-Windows.exe
+          retention-days: 30
+
+      - name: Publish GitHub Release (non-latest so Android updater is unaffected)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/QuickDrop-Windows.exe --clobber
+          else
+            gh release create "$TAG" dist/QuickDrop-Windows.exe \
+              --title "QuickDrop Windows $TAG" \
+              --notes "Портативная сборка QuickDrop для Windows (один файл .exe, со встроенным yt-dlp и ffmpeg). Хоткей: Ctrl+Shift+D." \
+              --latest=false
+          fi
