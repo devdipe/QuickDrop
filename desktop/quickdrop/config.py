@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .logger import app_data_dir, log
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 
 
 def default_download_dir() -> str:
