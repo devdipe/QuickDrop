@@ -6,11 +6,14 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
@@ -59,6 +62,7 @@ class OverlayService : Service() {
     private enum class Mode { COLLAPSED, BUBBLE, PANEL }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val downloadQueue = Channel<String>(Channel.UNLIMITED)
     private val pendingCount = AtomicInteger(0)
     private val batchTotal = AtomicInteger(0)
@@ -98,6 +102,7 @@ class OverlayService : Service() {
     private var dockedRight = true
     private var anchorX = 0
     private var anchorY = 0
+    private var isReadingClipboard = false
 
     private var bubbleSizePx = 0
     private var tabWidthPx = 0
@@ -461,9 +466,7 @@ class OverlayService : Service() {
 
         btnPaste.setOnClickListener {
             applyMode(Mode.BUBBLE, persist = true)
-            startActivity(Intent(this, PasteActionActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            })
+            tryReadClipboardFromOverlay()
         }
 
         btnFolder.setOnClickListener {
@@ -852,8 +855,89 @@ class OverlayService : Service() {
         nm.notify(NOTIF_DONE_ID, n)
     }
 
+    private fun tryReadClipboardFromOverlay() {
+        if (isReadingClipboard) return
+        val view = overlayView ?: return
+
+        // Fast path: clipboard might already be readable (e.g. Android < 10 or app focused)
+        val immediateText = readClipboardText()
+        if (!immediateText.isNullOrBlank()) {
+            handlePastedText(immediateText)
+            return
+        }
+
+        // Briefly allow the overlay window to receive focus so Android lets us read
+        // ClipboardManager without launching an Activity (which triggers YouTube PiP).
+        isReadingClipboard = true
+        params.flags = (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()) or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        safeUpdateLayout()
+
+        fun attemptRead(attempt: Int) {
+            if (!isRunning || overlayView == null) {
+                isReadingClipboard = false
+                return
+            }
+
+            val hasFocus = view.hasWindowFocus()
+            val text = readClipboardText()
+
+            if (text == null && !hasFocus && attempt < 2) {
+                mainHandler.postDelayed({ attemptRead(attempt + 1) }, 70L)
+                return
+            }
+
+            try {
+                when {
+                    text != null -> handlePastedText(text)
+                    hasFocus -> Toast.makeText(this, "В буфере обмена нет ссылки", Toast.LENGTH_SHORT).show()
+                    else -> launchPasteFallback()
+                }
+            } finally {
+                params.flags = (params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) and
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL.inv()
+                safeUpdateLayout()
+                isReadingClipboard = false
+            }
+        }
+
+        mainHandler.postDelayed({ attemptRead(0) }, 70L)
+    }
+
+    private fun readClipboardText(): String? {
+        return try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = clipboard.primaryClip ?: return null
+            if (clip.itemCount <= 0) return null
+            clip.getItemAt(0).coerceToText(this)?.toString()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun handlePastedText(rawText: String) {
+        val url = PasteActionActivity.extractFirstUrl(rawText)
+        if (url.isNullOrBlank()) {
+            Toast.makeText(this, "В буфере обмена нет ссылки", Toast.LENGTH_SHORT).show()
+        } else {
+            enqueueDownload(url)
+        }
+    }
+
+    private fun launchPasteFallback() {
+        startActivity(Intent(this, PasteActionActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_NO_USER_ACTION or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION
+            )
+        })
+    }
+
     override fun onDestroy() {
         isRunning = false
+        isReadingClipboard = false
+        mainHandler.removeCallbacksAndMessages(null)
         hideBadgeJob?.cancel()
         downloadQueue.close()
         scope.cancel()

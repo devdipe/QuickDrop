@@ -546,18 +546,29 @@ object MediaDownloader {
 
         if (bestUrl.isBlank()) return null
 
-        val ext = if (isVideo) "mp4" else guessExt(bestUrl, "jpg")
+        val finalUrl = if (!isVideo) upgradeTwitterImageUrl(bestUrl) else bestUrl
+        val ext = if (isVideo) "mp4" else guessExt(finalUrl, "jpg")
         val qualityLabel = if (isVideo && width > 0 && height > 0) {
             "${minOf(width, height)}p"
         } else {
             ""
         }
         return buildItem(
-            url = bestUrl,
+            url = finalUrl,
             ext = ext,
             detectExtFromContentType = !isVideo,
             qualityLabel = qualityLabel
         )
+    }
+
+    private fun upgradeTwitterImageUrl(rawUrl: String): String {
+        if (!rawUrl.contains("pbs.twimg.com/media/", ignoreCase = true)) return rawUrl
+        return when {
+            Regex("([?&])name=[^&]*").containsMatchIn(rawUrl) ->
+                rawUrl.replace(Regex("([?&])name=[^&]*"), "$1name=orig")
+            rawUrl.contains('?') -> "$rawUrl&name=orig"
+            else -> "$rawUrl?name=orig"
+        }
     }
 
     private fun extractXMediaFromHtml(html: String): List<MediaItem> {
@@ -568,7 +579,17 @@ object MediaDownloader {
             .distinct()
             .toList()
         if (videoMatches.isNotEmpty()) {
-            return listOf(buildItem(videoMatches.first(), "mp4"))
+            val bestVideo = videoMatches.maxByOrNull { url ->
+                val dim = Regex("/(\\d{2,4})x(\\d{2,4})/").find(url)
+                if (dim != null) {
+                    val w = dim.groupValues[1].toIntOrNull() ?: 0
+                    val h = dim.groupValues[2].toIntOrNull() ?: 0
+                    minOf(w, h)
+                } else {
+                    0
+                }
+            } ?: videoMatches.first()
+            return listOf(buildItem(bestVideo, "mp4"))
         }
 
         val ogVideo = Regex("<meta[^>]+property=[\"'](?:og:video(?::secure_url)?|twitter:player:stream)[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
@@ -579,7 +600,7 @@ object MediaDownloader {
 
         val pbsImages = Regex("https?://pbs\\.twimg\\.com/media/[^\"'\\s<]+", RegexOption.IGNORE_CASE)
             .findAll(unescaped)
-            .map { it.value }
+            .map { upgradeTwitterImageUrl(it.value) }
             .distinct()
             .toList()
         if (pbsImages.isNotEmpty()) {
@@ -656,12 +677,17 @@ object MediaDownloader {
         }
 
         // 2. Video (prefer HD no-watermark, then standard no-watermark, then watermarked fallback)
-        val videoUrl = normalizeTikWmUrl(data.optString("hdplay"))
-            ?: normalizeTikWmUrl(data.optString("play"))
-            ?: normalizeTikWmUrl(data.optString("wmplay"))
-            ?: return emptyList()
+        val hdUrl = normalizeTikWmUrl(data.optString("hdplay"))
+        val playUrl = normalizeTikWmUrl(data.optString("play"))
+        val wmUrl = normalizeTikWmUrl(data.optString("wmplay"))
+        val videoUrl = hdUrl ?: playUrl ?: wmUrl ?: return emptyList()
+        val qualityLabel = when {
+            hdUrl != null -> "HD"
+            playUrl != null -> ""
+            else -> "WM"
+        }
 
-        return listOf(buildItem(videoUrl, "mp4", headers = ttHeaders))
+        return listOf(buildItem(videoUrl, "mp4", headers = ttHeaders, qualityLabel = qualityLabel))
     }
 
     private fun normalizeTikWmUrl(raw: String?): String? {
@@ -895,15 +921,22 @@ object MediaDownloader {
     private fun extractMediaFromHtml(html: String): List<MediaItem> {
         val unescaped = html.replace("&amp;", "&").replace("\\u002F", "/")
 
-        // 1. Direct v.redd.it MP4 video (with audio muxing candidates)
-        val vreddit = Regex("https?://v\\.redd\\.it/[A-Za-z0-9]+/DASH_[A-Za-z0-9_]+\\.mp4[^\"'\\s<]*")
-            .find(unescaped)?.value
+        // 1. Direct v.redd.it MP4 video (pick highest DASH resolution, with audio muxing candidates)
+        val vreddit = Regex("https?://v\\.redd\\.it/[A-Za-z0-9]+/DASH_(\\d+)\\.mp4[^\"'\\s<]*")
+            .findAll(unescaped)
+            .maxByOrNull { it.groupValues[1].toIntOrNull() ?: 0 }
+            ?.value
+            ?: Regex("https?://v\\.redd\\.it/[A-Za-z0-9]+/DASH_[A-Za-z0-9_]+\\.mp4[^\"'\\s<]*")
+                .find(unescaped)?.value
         if (!vreddit.isNullOrBlank()) {
+            val dashRes = Regex("DASH_(\\d+)\\.mp4").find(vreddit)?.groupValues?.get(1)
+            val qualityLabel = if (!dashRes.isNullOrBlank()) "${dashRes}p" else ""
             return listOf(
                 buildItem(
                     vreddit,
                     "mp4",
-                    audioCandidateUrls = buildRedditAudioCandidates(vreddit)
+                    audioCandidateUrls = buildRedditAudioCandidates(vreddit),
+                    qualityLabel = qualityLabel
                 )
             )
         }
@@ -972,8 +1005,10 @@ object MediaDownloader {
         } ?: return emptyList()
 
         val urls = JSONObject(gifJson).optJSONObject("gif")?.optJSONObject("urls") ?: return emptyList()
-        val mp4Url = urls.optString("hd").ifBlank { urls.optString("sd") }
-        return if (mp4Url.isNotBlank()) listOf(buildItem(mp4Url, "mp4")) else emptyList()
+        val hdUrl = urls.optString("hd")
+        val mp4Url = hdUrl.ifBlank { urls.optString("sd") }
+        val qualityLabel = if (hdUrl.isNotBlank()) "HD" else ""
+        return if (mp4Url.isNotBlank()) listOf(buildItem(mp4Url, "mp4", qualityLabel = qualityLabel)) else emptyList()
     }
 
     // -------------------------------------------------------------------------

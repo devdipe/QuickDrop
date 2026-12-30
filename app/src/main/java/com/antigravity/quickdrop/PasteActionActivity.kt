@@ -11,6 +11,14 @@ import androidx.appcompat.app.AppCompatActivity
 
 class PasteActionActivity : AppCompatActivity() {
 
+    companion object {
+        fun extractFirstUrl(text: String?): String? {
+            if (text.isNullOrBlank()) return null
+            val regex = Regex("https?://\\S+")
+            return regex.find(text)?.value?.trimEnd('.', ',', ')', ']', '>', '"', '\'')
+        }
+    }
+
     private var handled = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private val fallbackRunnable = Runnable {
@@ -41,8 +49,16 @@ class PasteActionActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        overridePendingTransition(0, 0)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun finishNoAnim() {
+        finish()
+        overridePendingTransition(0, 0)
     }
 
     private fun readClipboardAndProceed() {
@@ -57,7 +73,7 @@ class PasteActionActivity : AppCompatActivity() {
         val url = extractFirstUrl(rawText)
         if (url.isNullOrBlank()) {
             Toast.makeText(this, "В буфере обмена нет ссылки", Toast.LENGTH_SHORT).show()
-            finish()
+            finishNoAnim()
             return
         }
 
@@ -72,7 +88,7 @@ class PasteActionActivity : AppCompatActivity() {
             }
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             startActivity(Intent(this, FolderPickerActivity::class.java))
-            finish()
+            finishNoAnim()
             return
         }
 
@@ -81,12 +97,6 @@ class PasteActionActivity : AppCompatActivity() {
             putExtra(OverlayService.EXTRA_URL, url)
         }
         startForegroundService(serviceIntent)
-        finish()
-    }
-
-    private fun extractFirstUrl(text: String?): String? {
-        if (text.isNullOrBlank()) return null
-        val regex = Regex("https?://\\S+")
-        return regex.find(text)?.value?.trimEnd('.', ',', ')', ']', '>', '"', '\'')
+        finishNoAnim()
     }
 }
