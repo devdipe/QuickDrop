@@ -3,7 +3,6 @@ package com.antigravity.quickdrop
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import java.io.File
@@ -22,7 +21,6 @@ object AppLogger {
     private const val MAX_LINES = 220
     private const val MAX_BYTES = 48 * 1024
     private const val MAX_ISSUE_LOG_CHARS = 3800
-    private const val REPO_ISSUES_NEW = "https://github.com/devdipe/QuickDrop/issues/new"
 
     private val lock = Any()
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
@@ -137,25 +135,6 @@ object AppLogger {
         return try {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("QuickDrop Logs", buildReport(context)))
-            true
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    fun openGitHubIssue(context: Context): Boolean {
-        val report = buildReport(context)
-        val title = "Диагностика QuickDrop v${BuildConfig.VERSION_NAME}"
-        val body = "Опишите проблему (например: скачало со 2-го раза):\n\n```\n$report\n```"
-        val issueUrl = Uri.parse(REPO_ISSUES_NEW).buildUpon()
-            .appendQueryParameter("title", title)
-            .appendQueryParameter("body", body)
-            .build()
-        return try {
-            val intent = Intent(Intent.ACTION_VIEW, issueUrl).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
             true
         } catch (_: Exception) {
             false

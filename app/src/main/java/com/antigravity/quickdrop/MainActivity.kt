@@ -68,7 +68,6 @@ class MainActivity : AppCompatActivity() {
         btnCheckUpdate = findViewById(R.id.btnCheckUpdate)
 
         val btnCopyLogs = findViewById<Button>(R.id.btnCopyLogs)
-        val btnSendLogsGitHub = findViewById<Button>(R.id.btnSendLogsGitHub)
         val btnClearLogs = findViewById<Button>(R.id.btnClearLogs)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -130,18 +129,6 @@ class MainActivity : AppCompatActivity() {
                 if (ok) "Безопасные логи скопированы" else "Не удалось скопировать логи",
                 Toast.LENGTH_SHORT
             ).show()
-        }
-
-        btnSendLogsGitHub.setOnClickListener {
-            val ok = AppLogger.openGitHubIssue(this)
-            if (!ok) {
-                AppLogger.copyReportToClipboard(this)
-                Toast.makeText(
-                    this,
-                    "Браузер не найден — логи скопированы в буфер",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
         }
 
         btnClearLogs.setOnClickListener {
