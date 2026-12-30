@@ -20,11 +20,22 @@ class PasteActionActivity : AppCompatActivity() {
     }
 
     private var handled = false
+    private var retriedFallback = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private val fallbackRunnable = Runnable {
         if (!handled && !isFinishing) {
-            handled = true
-            readClipboardAndProceed()
+            if (!hasWindowFocus() && !retriedFallback) {
+                retriedFallback = true
+                mainHandler.postDelayed({
+                    if (!handled && !isFinishing) {
+                        handled = true
+                        readClipboardAndProceed()
+                    }
+                }, 250L)
+            } else {
+                handled = true
+                readClipboardAndProceed()
+            }
         }
     }
 
@@ -32,7 +43,7 @@ class PasteActionActivity : AppCompatActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && !handled) {
             handled = true
-            mainHandler.removeCallbacks(fallbackRunnable)
+            mainHandler.removeCallbacksAndMessages(null)
             readClipboardAndProceed()
         }
     }
@@ -40,12 +51,12 @@ class PasteActionActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         if (!handled) {
-            mainHandler.postDelayed(fallbackRunnable, 180L)
+            mainHandler.postDelayed(fallbackRunnable, 450L)
         }
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacks(fallbackRunnable)
+        mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 

@@ -68,6 +68,7 @@ class OverlayService : Service() {
     private val batchTotal = AtomicInteger(0)
     private val batchDone = AtomicInteger(0)
     private val batchFailed = AtomicInteger(0)
+    private val batchGen = AtomicInteger(0)
 
     private var hideBadgeJob: Job? = null
     private var lastNotifTimeMs = 0L
@@ -171,7 +172,10 @@ class OverlayService : Service() {
         }
 
         val nowPending = pendingCount.incrementAndGet()
-        batchTotal.incrementAndGet()
+        val newTotal = batchTotal.incrementAndGet()
+        if (nowPending == 1 && newTotal == 1) {
+            batchGen.incrementAndGet()
+        }
         downloadQueue.trySend(url)
 
         hideBadgeJob?.cancel()
@@ -189,13 +193,14 @@ class OverlayService : Service() {
     private fun startQueueWorker() {
         scope.launch {
             for (url in downloadQueue) {
+                val activeGen = batchGen.get()
                 val folderUri = Prefs.getUsableSaveUri(this@OverlayService)
                 if (folderUri == null) {
                     val left = pendingCount.decrementAndGet().coerceAtLeast(0)
                     Prefs.setPendingUrl(this@OverlayService, url)
                     withContext(Dispatchers.Main) {
-                        if (left == 0) {
-                            finishBatch(lastMessage = "Подтвердите доступ к папке сохранения", isError = true)
+                        if (left == 0 && batchGen.get() == activeGen && pendingCount.get() == 0) {
+                            finishBatch(activeGen, lastMessage = "Подтвердите доступ к папке сохранения", isError = true)
                         }
                         startActivity(Intent(this@OverlayService, FolderPickerActivity::class.java).apply {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -206,8 +211,10 @@ class OverlayService : Service() {
 
                 val remainingAfterThis = (pendingCount.get() - 1).coerceAtLeast(0)
                 withContext(Dispatchers.Main) {
-                    updateOverlayProgress(formatBadgeText(-1, remainingAfterThis), -1, visible = true)
-                    updateProgressNotification(-1, "Поиск медиа…", remainingAfterThis, force = true)
+                    if (batchGen.get() == activeGen && pendingCount.get() > 0) {
+                        updateOverlayProgress(formatBadgeText(-1, remainingAfterThis), -1, visible = true)
+                        updateProgressNotification(-1, "Поиск медиа…", remainingAfterThis, force = true)
+                    }
                 }
 
                 val result = MediaDownloader.download(
@@ -218,13 +225,15 @@ class OverlayService : Service() {
                     val rem = (pendingCount.get() - 1).coerceAtLeast(0)
                     val badge = formatBadgeText(pct, rem)
                     scope.launch(Dispatchers.Main) {
-                        updateOverlayProgress(badge, pct, visible = true)
-                        updateProgressNotification(
-                            percent = pct,
-                            statusText = statusText,
-                            remaining = rem,
-                            force = (pct == 100)
-                        )
+                        if (batchGen.get() == activeGen && pendingCount.get() > 0) {
+                            updateOverlayProgress(badge, pct, visible = true)
+                            updateProgressNotification(
+                                percent = pct,
+                                statusText = statusText,
+                                remaining = rem,
+                                force = (pct == 100)
+                            )
+                        }
                     }
                 }
 
@@ -239,11 +248,11 @@ class OverlayService : Service() {
                             "Сохранено файлов: ${result.count}$qualitySuffix"
                         }
                         withContext(Dispatchers.Main) {
-                            if (left == 0) {
-                                finishBatch(lastMessage = msg)
+                            if (left == 0 && batchGen.get() == activeGen && pendingCount.get() == 0) {
+                                finishBatch(activeGen, lastMessage = msg)
                             } else {
                                 Toast.makeText(this@OverlayService, msg, Toast.LENGTH_SHORT).show()
-                                updateProgressNotification(0, "Следующая ссылка…", left - 1, force = true)
+                                updateProgressNotification(0, "Следующая ссылка…", (pendingCount.get() - 1).coerceAtLeast(0), force = true)
                             }
                         }
                     }
@@ -252,8 +261,8 @@ class OverlayService : Service() {
                         Prefs.setPendingUrl(this@OverlayService, url)
                         withContext(Dispatchers.Main) {
                             Toast.makeText(this@OverlayService, result.message, Toast.LENGTH_LONG).show()
-                            if (left == 0) {
-                                finishBatch(lastMessage = result.message, isError = true)
+                            if (left == 0 && batchGen.get() == activeGen && pendingCount.get() == 0) {
+                                finishBatch(activeGen, lastMessage = result.message, isError = true)
                             }
                             startActivity(Intent(this@OverlayService, FolderPickerActivity::class.java).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -264,11 +273,11 @@ class OverlayService : Service() {
                         batchFailed.incrementAndGet()
                         withContext(Dispatchers.Main) {
                             Toast.makeText(this@OverlayService, result.message, Toast.LENGTH_LONG).show()
-                            if (left == 0) {
-                                finishBatch(lastMessage = result.message, isError = true)
+                            if (left == 0 && batchGen.get() == activeGen && pendingCount.get() == 0) {
+                                finishBatch(activeGen, lastMessage = result.message, isError = true)
                             } else {
                                 notifyDone(result.message)
-                                updateProgressNotification(0, "Следующая ссылка…", left - 1, force = true)
+                                updateProgressNotification(0, "Следующая ссылка…", (pendingCount.get() - 1).coerceAtLeast(0), force = true)
                             }
                         }
                     }
@@ -277,7 +286,9 @@ class OverlayService : Service() {
         }
     }
 
-    private fun finishBatch(lastMessage: String, isError: Boolean = false) {
+    private fun finishBatch(expectedGen: Int, lastMessage: String, isError: Boolean = false) {
+        if (batchGen.get() != expectedGen || pendingCount.get() > 0) return
+
         val total = batchTotal.getAndSet(0)
         val done = batchDone.getAndSet(0)
         val failed = batchFailed.getAndSet(0)
@@ -305,7 +316,7 @@ class OverlayService : Service() {
         hideBadgeJob?.cancel()
         hideBadgeJob = scope.launch(Dispatchers.Main) {
             delay(1600)
-            if (pendingCount.get() == 0) {
+            if (batchGen.get() == expectedGen && pendingCount.get() == 0) {
                 updateOverlayProgress("", 0, visible = false)
             }
         }
@@ -882,14 +893,15 @@ class OverlayService : Service() {
             val hasFocus = view.hasWindowFocus()
             val text = readClipboardText()
 
-            if (text == null && !hasFocus && attempt < 2) {
-                mainHandler.postDelayed({ attemptRead(attempt + 1) }, 70L)
+            if (text.isNullOrBlank() && attempt < 3) {
+                val nextDelay = 70L + (attempt + 1) * 30L
+                mainHandler.postDelayed({ attemptRead(attempt + 1) }, nextDelay)
                 return
             }
 
             try {
                 when {
-                    text != null -> handlePastedText(text)
+                    !text.isNullOrBlank() -> handlePastedText(text)
                     hasFocus -> Toast.makeText(this, "В буфере обмена нет ссылки", Toast.LENGTH_SHORT).show()
                     else -> launchPasteFallback()
                 }

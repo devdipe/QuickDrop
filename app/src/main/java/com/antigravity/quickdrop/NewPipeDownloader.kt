@@ -49,20 +49,36 @@ class NewPipeDownloader(private val client: OkHttpClient) : Downloader() {
             }
         }
 
-        val response = client.newCall(okReqBuilder.build()).execute()
-        response.use { resp ->
-            if (resp.code == 429) {
-                throw ReCaptchaException("reCaptcha Challenge requested", url)
+        var lastIo: IOException? = null
+        for (attempt in 0..1) {
+            try {
+                val response = client.newCall(okReqBuilder.build()).execute()
+                response.use { resp ->
+                    if (resp.code == 429) {
+                        throw ReCaptchaException("reCaptcha Challenge requested", url)
+                    }
+                    val bodyString = resp.body?.string()
+                    val latestUrl = resp.request.url.toString()
+                    return Response(
+                        resp.code,
+                        resp.message,
+                        resp.headers.toMultimap(),
+                        bodyString,
+                        latestUrl
+                    )
+                }
+            } catch (e: ReCaptchaException) {
+                throw e
+            } catch (e: IOException) {
+                lastIo = e
+                if (attempt == 0) {
+                    try {
+                        Thread.sleep(350L)
+                    } catch (_: InterruptedException) {
+                    }
+                }
             }
-            val bodyString = resp.body?.string()
-            val latestUrl = resp.request.url.toString()
-            return Response(
-                resp.code,
-                resp.message,
-                resp.headers.toMultimap(),
-                bodyString,
-                latestUrl
-            )
         }
+        throw lastIo ?: IOException("Network request failed for $url")
     }
 }

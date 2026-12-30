@@ -179,35 +179,73 @@ object MediaDownloader {
         baseName: String,
         onProgress: (Int, String) -> Unit
     ): String? {
-        onProgress(0, "Скачивание…")
-        val req = buildRequest(item.url, item.headers)
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("HTTP ${resp.code}")
-            }
-            val body = resp.body ?: return null
-            val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
-            val finalExt = if (item.detectExtFromContentType) {
-                extFromMime(contentType) ?: item.extension
-            } else {
-                item.extension
-            }
-            val finalMime = if (item.detectExtFromContentType && !contentType.isNullOrBlank()) {
-                contentType
-            } else {
-                item.mimeType
-            }
-            val fileName = "$baseName.$finalExt"
-            val doc = tree.createFile(finalMime, fileName)
-                ?: throw SecurityException("Нет доступа к выбранной папке")
-            val totalBytes = body.contentLength()
-            context.contentResolver.openOutputStream(doc.uri)?.use { out ->
-                copyStreamWithProgress(body.byteStream(), out, totalBytes) { pct ->
-                    onProgress(pct, "Скачивание…")
+        val maxAttempts = 3
+        var lastError: Exception? = null
+        for (attempt in 1..maxAttempts) {
+            onProgress(0, if (attempt == 1) "Скачивание…" else "Повтор загрузки…")
+            var createdDoc: DocumentFile? = null
+            try {
+                val req = buildRequest(item.url, item.headers)
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        if (isRetryableStatus(resp.code) && attempt < maxAttempts) {
+                            sleepBackoff(attempt)
+                            return@use
+                        }
+                        throw IllegalStateException("HTTP ${resp.code}")
+                    }
+                    val body = resp.body ?: return null
+                    val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+                    val finalExt = if (item.detectExtFromContentType) {
+                        extFromMime(contentType) ?: item.extension
+                    } else {
+                        item.extension
+                    }
+                    val finalMime = if (item.detectExtFromContentType && !contentType.isNullOrBlank()) {
+                        contentType
+                    } else {
+                        item.mimeType
+                    }
+                    val fileName = "$baseName.$finalExt"
+                    val doc = tree.createFile(finalMime, fileName)
+                        ?: throw SecurityException("Нет доступа к выбранной папке")
+                    createdDoc = doc
+                    val totalBytes = body.contentLength()
+                    val out = context.contentResolver.openOutputStream(doc.uri)
+                    if (out == null) {
+                        try {
+                            doc.delete()
+                        } catch (_: Exception) {
+                        }
+                        return null
+                    }
+                    out.use { stream ->
+                        copyStreamWithProgress(body.byteStream(), stream, totalBytes) { pct ->
+                            onProgress(pct, "Скачивание…")
+                        }
+                    }
+                    return fileName
                 }
-            } ?: return null
-            return fileName
+            } catch (e: SecurityException) {
+                throw e
+            } catch (e: java.io.IOException) {
+                try {
+                    createdDoc?.delete()
+                } catch (_: Exception) {
+                }
+                lastError = e
+                if (attempt < maxAttempts) {
+                    sleepBackoff(attempt)
+                }
+            } catch (e: Exception) {
+                try {
+                    createdDoc?.delete()
+                } catch (_: Exception) {
+                }
+                throw e
+            }
         }
+        throw lastError ?: IllegalStateException("Сетевая ошибка при скачивании")
     }
 
     private fun downloadAndMux(
@@ -257,14 +295,30 @@ object MediaDownloader {
             val doc = tree.createFile("video/mp4", fileName)
                 ?: throw SecurityException("Нет доступа к выбранной папке")
             val saveTotal = fileToSave.length()
-            context.contentResolver.openOutputStream(doc.uri)?.use { out ->
-                fileToSave.inputStream().use { input ->
-                    copyStreamWithProgress(input, out, saveTotal) { pct ->
-                        val scaled = if (pct < 0) 98 else 97 + (pct * 3) / 100
-                        onProgress(scaled, "Сохранение…")
+            try {
+                val out = context.contentResolver.openOutputStream(doc.uri)
+                if (out == null) {
+                    try {
+                        doc.delete()
+                    } catch (_: Exception) {
+                    }
+                    return null
+                }
+                out.use { stream ->
+                    fileToSave.inputStream().use { input ->
+                        copyStreamWithProgress(input, stream, saveTotal) { pct ->
+                            val scaled = if (pct < 0) 98 else 97 + (pct * 3) / 100
+                            onProgress(scaled, "Сохранение…")
+                        }
                     }
                 }
-            } ?: return null
+            } catch (e: Exception) {
+                try {
+                    doc.delete()
+                } catch (_: Exception) {
+                }
+                throw e
+            }
             fileName
         } finally {
             videoTemp.delete()
@@ -279,20 +333,36 @@ object MediaDownloader {
         target: File,
         onProgress: (Int) -> Unit = {}
     ): Boolean {
-        val req = buildRequest(url, headers)
-        return try {
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return false
-                val body = resp.body ?: return false
-                val totalBytes = body.contentLength()
-                target.outputStream().use { out ->
-                    copyStreamWithProgress(body.byteStream(), out, totalBytes, onProgress)
+        val maxAttempts = 3
+        for (attempt in 1..maxAttempts) {
+            val req = buildRequest(url, headers)
+            try {
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        if (isRetryableStatus(resp.code) && attempt < maxAttempts) {
+                            sleepBackoff(attempt)
+                            return@use
+                        }
+                        return false
+                    }
+                    val body = resp.body ?: return false
+                    val totalBytes = body.contentLength()
+                    target.outputStream().use { out ->
+                        copyStreamWithProgress(body.byteStream(), out, totalBytes, onProgress)
+                    }
+                    if (target.length() > 0L) return true
                 }
-                target.length() > 0L
+            } catch (_: java.io.IOException) {
+                target.delete()
+                if (attempt < maxAttempts) {
+                    sleepBackoff(attempt)
+                }
+            } catch (_: Exception) {
+                target.delete()
+                return false
             }
-        } catch (_: Exception) {
-            false
         }
+        return false
     }
 
     private fun copyStreamWithProgress(
@@ -341,8 +411,9 @@ object MediaDownloader {
         val lower = rawUrl.lowercase()
 
         // Direct media URL (exclude Reddit/YouTube/TikTok pages)
+        val cleanPath = lower.substringBefore('?').substringBefore('#')
         val directExt = listOf("mp4", "webm", "mov", "gif", "jpg", "jpeg", "png", "webp")
-            .firstOrNull { lower.substringBefore('?').endsWith(".$it") }
+            .firstOrNull { cleanPath.endsWith(".$it") }
         if (directExt != null) {
             return listOf(buildItem(rawUrl, directExt))
         }
@@ -641,14 +712,43 @@ object MediaDownloader {
             .header("Accept", "application/json")
             .build()
 
-        val jsonStr = client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("TikWM вернул HTTP ${resp.code}")
+        var jsonStr: String? = null
+        var lastError: Exception? = null
+        for (attempt in 1..2) {
+            try {
+                val respStr = client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        if (isRetryableStatus(resp.code) && attempt == 1) {
+                            return@use null
+                        }
+                        throw IllegalStateException("TikWM вернул HTTP ${resp.code}")
+                    }
+                    resp.body?.string()
+                }
+                if (!respStr.isNullOrBlank()) {
+                    val probe = JSONObject(respStr)
+                    if (probe.optInt("code", -1) != 0 && attempt == 1) {
+                        // TikWM free API rate-limits to ~1 req/sec or occasionally glitches
+                        sleepBackoff(attempt, baseMs = 1100L)
+                        continue
+                    }
+                    jsonStr = respStr
+                    break
+                }
+            } catch (e: java.io.IOException) {
+                lastError = e
+            } catch (e: Exception) {
+                if (attempt == 2) throw e
+                lastError = e
             }
-            resp.body?.string()
-        } ?: throw IllegalStateException("Пустой ответ от TikWM")
+            if (attempt == 1) {
+                sleepBackoff(attempt, baseMs = 1100L)
+            }
+        }
+        val finalJsonStr = jsonStr
+            ?: throw (lastError ?: IllegalStateException("Пустой ответ от TikWM"))
 
-        val root = JSONObject(jsonStr)
+        val root = JSONObject(finalJsonStr)
         val code = root.optInt("code", -1)
         if (code != 0) {
             val msg = root.optString("msg", "не удалось разобрать ссылку TikTok")
@@ -709,11 +809,23 @@ object MediaDownloader {
                 .url(rawUrl)
                 .header("User-Agent", redditUa)
                 .build()
-            try {
-                client.newCall(req).execute().use { resp ->
-                    resolvedUrl = resp.request.url.toString().substringBefore('?').trimEnd('/')
+            for (attempt in 1..2) {
+                try {
+                    client.newCall(req).execute().use { resp ->
+                        if (isRetryableStatus(resp.code) && attempt == 1) {
+                            return@use
+                        }
+                        resolvedUrl = resp.request.url.toString().substringBefore('?').trimEnd('/')
+                        return@use
+                    }
+                    if (!resolvedUrl.contains("/s/") && resolvedUrl.contains("/comments/")) {
+                        break
+                    }
+                } catch (_: Exception) {
                 }
-            } catch (_: Exception) {
+                if (attempt == 1) {
+                    sleepBackoff(attempt)
+                }
             }
         }
 
@@ -1299,17 +1411,44 @@ object MediaDownloader {
     // Helpers
     // -------------------------------------------------------------------------
 
-    private fun fetchText(url: String, userAgent: String = USER_AGENT): String? {
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", userAgent)
-            .build()
-        return try {
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) null else resp.body?.string()
+    private fun fetchText(url: String, userAgent: String = USER_AGENT, retries: Int = 2): String? {
+        val maxAttempts = retries.coerceAtLeast(1)
+        for (attempt in 1..maxAttempts) {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", userAgent)
+                .build()
+            try {
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        if (isRetryableStatus(resp.code) && attempt < maxAttempts) {
+                            sleepBackoff(attempt)
+                            return@use
+                        }
+                        return null
+                    }
+                    val body = resp.body?.string()
+                    if (!body.isNullOrBlank()) return body
+                }
+            } catch (_: java.io.IOException) {
+                if (attempt < maxAttempts) {
+                    sleepBackoff(attempt)
+                }
+            } catch (_: Exception) {
+                return null
             }
-        } catch (_: Exception) {
-            null
+        }
+        return null
+    }
+
+    private fun isRetryableStatus(code: Int): Boolean {
+        return code == 429 || code == 500 || code == 502 || code == 503 || code == 504
+    }
+
+    private fun sleepBackoff(attempt: Int, baseMs: Long = 450L) {
+        try {
+            Thread.sleep(baseMs * attempt)
+        } catch (_: InterruptedException) {
         }
     }
 
