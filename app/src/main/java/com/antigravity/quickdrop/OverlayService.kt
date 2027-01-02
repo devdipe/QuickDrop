@@ -343,29 +343,43 @@ class OverlayService : Service() {
     }
 
     private fun updateOverlayProgress(text: String, percent: Int, visible: Boolean) {
+        val prevGravity = params.gravity
+        val prevX = params.x
+        val prevY = params.y
+        val wasVisible = progressVisible
+
         progressVisible = visible
         currentBadgeText = text
         currentPercent = percent
         if (visible && text.isNotEmpty()) {
-            tvProgressSide.text = text
-            tvProgressBelow.text = text
+            if (tvProgressSide.text.toString() != text) {
+                tvProgressSide.text = text
+            }
+            if (tvProgressBelow.text.toString() != text) {
+                tvProgressBelow.text = text
+            }
         }
         syncProgressBadgePlacement()
-        safeUpdateLayout()
+
+        // Calling updateViewLayout on every percent tick forces WindowManager to
+        // re-position the window asynchronously, making the edge arrow jump on OxygenOS/MIUI.
+        if (params.gravity != prevGravity || params.x != prevX || params.y != prevY || wasVisible != visible) {
+            safeUpdateLayout()
+        }
     }
 
     private fun syncProgressBadgePlacement() {
         if (!progressVisible) {
-            tvProgressSide.visibility = View.GONE
-            tvProgressBelow.visibility = View.GONE
+            if (tvProgressSide.visibility != View.GONE) tvProgressSide.visibility = View.GONE
+            if (tvProgressBelow.visibility != View.GONE) tvProgressBelow.visibility = View.GONE
             progressRing.setProgress(0, visible = false)
             return
         }
 
         if (mode == Mode.COLLAPSED) {
             progressRing.setProgress(0, visible = false)
-            tvProgressBelow.visibility = View.GONE
-            tvProgressSide.visibility = View.VISIBLE
+            if (tvProgressBelow.visibility != View.GONE) tvProgressBelow.visibility = View.GONE
+            if (tvProgressSide.visibility != View.VISIBLE) tvProgressSide.visibility = View.VISIBLE
             arrangeSideBadgeForEdge(dockedRight)
             params.gravity = if (dockedRight) {
                 Gravity.TOP or Gravity.END
@@ -374,13 +388,14 @@ class OverlayService : Service() {
             }
             params.x = 0
         } else {
-            tvProgressSide.visibility = View.GONE
-            tvProgressBelow.visibility = View.VISIBLE
+            if (tvProgressSide.visibility != View.GONE) tvProgressSide.visibility = View.GONE
+            if (tvProgressBelow.visibility != View.VISIBLE) tvProgressBelow.visibility = View.VISIBLE
             progressRing.setProgress(currentPercent, visible = true)
         }
     }
 
     private fun arrangeSideBadgeForEdge(onRightEdge: Boolean) {
+        overlayRoot.gravity = Gravity.CENTER_VERTICAL or if (onRightEdge) Gravity.END else Gravity.START
         if (onRightEdge) {
             if (overlayRoot.getChildAt(0) !== tvProgressSide) {
                 overlayRoot.removeView(tvProgressSide)
