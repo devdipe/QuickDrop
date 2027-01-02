@@ -22,6 +22,7 @@ import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
@@ -142,7 +143,7 @@ class OverlayService : Service() {
         edgeSnapPx = dp(24)
         dragSlopPx = dp(6)
         dismissRadiusPx = dp(76)
-        minY = dp(24)
+        minY = 0
 
         createNotificationChannels()
         startForeground(NOTIF_OVERLAY_ID, buildOverlayNotification())
@@ -553,15 +554,39 @@ class OverlayService : Service() {
         }
     }
 
+    private fun shapeThrowComponent(rawPxPerSec: Float, thresholdDp: Float, rangeDp: Float): Float {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val absDp = abs(rawPxPerSec) / density
+        val sign = if (rawPxPerSec < 0f) -1f else 1f
+        val gain = if (absDp < thresholdDp) {
+            // Below threshold: very weak gentle settle so short drags stay accurate
+            val t = (absDp / thresholdDp).coerceIn(0f, 1f)
+            0.12f * t * t
+        } else {
+            // Above threshold: smooth exponential ramp for intentional flings
+            val over = ((absDp - thresholdDp) / rangeDp).coerceIn(0f, 1.8f)
+            val expNorm = (exp(over * 1.15) - 1.0) / (exp(1.15) - 1.0)
+            (0.12f + 0.98f * expNorm.toFloat()).coerceAtMost(1.35f)
+        }
+        return sign * absDp * gain * density
+    }
+
     private fun animateBubbleInertia(initialVx: Float, initialVy: Float) {
         cancelInertia()
-        var vx = initialVx.coerceIn(-4600f, 4600f)
-        var vy = initialVy.coerceIn(-4600f, 4600f)
-        val releaseSpeed = hypot(vx.toDouble(), vy.toDouble()).toFloat()
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        // Higher threshold on X because phone screens are narrower than they are tall
+        var vx = shapeThrowComponent(initialVx, thresholdDp = 540f, rangeDp = 920f)
+        var vy = shapeThrowComponent(initialVy, thresholdDp = 420f, rangeDp = 860f)
+        val maxPx = 4400f * (density / 2.75f).coerceIn(0.75f, 1.6f)
+        vx = vx.coerceIn(-maxPx, maxPx)
+        vy = vy.coerceIn(-maxPx, maxPx)
 
-        // Gentle drop near screen edge -> immediately tuck into arrow tab
+        val releaseSpeed = hypot(vx.toDouble(), vy.toDouble()).toFloat()
+        val releaseSpeedDp = releaseSpeed / density
+
+        // Gentle release: tuck immediately if near edge, or stay right where placed
         val initialScreenW = currentScreenSize().first
-        if (releaseSpeed < 360f) {
+        if (releaseSpeedDp < 90f) {
             when {
                 anchorX <= edgeSnapPx -> {
                     dockedRight = false
@@ -579,10 +604,10 @@ class OverlayService : Service() {
         var posX = anchorX.toFloat()
         var posY = anchorY.toFloat()
         var lastFrameNs = 0L
-        val bounceRestitution = 0.62f
-        val friction = 3.2f
-        val stopSpeed = 52f
-        val hardFling = releaseSpeed >= 950f
+        val bounceRestitution = 0.58f
+        val friction = 3.3f
+        val stopSpeed = 48f
+        val hardFling = releaseSpeedDp >= 380f
 
         val callback = object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
@@ -599,7 +624,7 @@ class OverlayService : Service() {
 
                 val (screenW, screenH) = currentScreenSize()
                 val maxX = (screenW - bubbleSizePx).coerceAtLeast(0).toFloat()
-                val maxY = (screenH - bubbleSizePx - dp(12)).coerceAtLeast(minY).toFloat()
+                val maxY = (screenH - bubbleSizePx).coerceAtLeast(0).toFloat()
                 val minYf = minY.toFloat()
 
                 posX += vx * dt
@@ -681,17 +706,20 @@ class OverlayService : Service() {
 
     private fun animateEdgeTabInertia(initialVy: Float) {
         cancelInertia()
-        var vy = initialVy.coerceIn(-4000f, 4000f)
-        if (abs(vy) < 120f) {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        var vy = shapeThrowComponent(initialVy, thresholdDp = 460f, rangeDp = 860f)
+        val maxPx = 4000f * (density / 2.75f).coerceIn(0.75f, 1.6f)
+        vy = vy.coerceIn(-maxPx, maxPx)
+        if ((abs(vy) / density) < 80f) {
             applyMode(Mode.COLLAPSED, persist = true)
             return
         }
 
         var posY = anchorY.toFloat()
         var lastFrameNs = 0L
-        val bounceRestitution = 0.56f
+        val bounceRestitution = 0.54f
         val friction = 3.5f
-        val stopSpeed = 52f
+        val stopSpeed = 48f
 
         val callback = object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
@@ -706,7 +734,7 @@ class OverlayService : Service() {
                 val dt = ((frameTimeNanos - lastFrameNs) / 1_000_000_000.0).toFloat().coerceIn(0.004f, 0.032f)
                 lastFrameNs = frameTimeNanos
 
-                val maxY = (currentScreenSize().second - tabHeightPx - dp(12)).coerceAtLeast(minY).toFloat()
+                val maxY = (currentScreenSize().second - tabHeightPx).coerceAtLeast(0).toFloat()
                 val minYf = minY.toFloat()
 
                 posY += vy * dt
@@ -1109,8 +1137,12 @@ class OverlayService : Service() {
 
     private fun currentScreenSize(): Pair<Int, Int> {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = windowManager.currentWindowMetrics.bounds
-            Pair(bounds.width(), bounds.height())
+            val metrics = windowManager.currentWindowMetrics
+            val bounds = metrics.bounds
+            val insets = metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars())
+            val w = (bounds.width() - insets.left - insets.right).coerceAtLeast(100)
+            val h = (bounds.height() - insets.top - insets.bottom).coerceAtLeast(100)
+            Pair(w, h)
         } else {
             val dm = resources.displayMetrics
             Pair(dm.widthPixels, dm.heightPixels)
@@ -1149,7 +1181,7 @@ class OverlayService : Service() {
     }
 
     private fun clampY(y: Int, viewHeight: Int): Int {
-        val maxY = (currentScreenSize().second - viewHeight - dp(12)).coerceAtLeast(minY)
+        val maxY = (currentScreenSize().second - viewHeight).coerceAtLeast(minY)
         return y.coerceIn(minY, maxY)
     }
 
