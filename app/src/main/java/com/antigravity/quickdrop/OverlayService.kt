@@ -15,12 +15,15 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -39,6 +42,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.hypot
 
 class OverlayService : Service() {
@@ -119,6 +123,8 @@ class OverlayService : Service() {
     private var minY = 0
     private var lastScreenW = 0
     private var lastScreenH = 0
+    private var inertiaCallback: Choreographer.FrameCallback? = null
+    private val settleInterpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -520,6 +526,226 @@ class OverlayService : Service() {
         applyMode(mode, persist = false)
     }
 
+    private fun cancelInertia() {
+        inertiaCallback?.let { cb ->
+            Choreographer.getInstance().removeFrameCallback(cb)
+        }
+        inertiaCallback = null
+    }
+
+    private fun animateViewScale(view: View, scale: Float, durationMs: Long) {
+        view.animate()
+            .scaleX(scale)
+            .scaleY(scale)
+            .setDuration(durationMs)
+            .setInterpolator(settleInterpolator)
+            .start()
+    }
+
+    private fun triggerBounceFeedback(target: View, impactSpeed: Float) {
+        if (impactSpeed < 300f) return
+        val squash = (0.95f - (impactSpeed / 5000f).coerceIn(0f, 0.08f))
+        target.scaleX = squash
+        target.scaleY = squash
+        animateViewScale(target, 1f, 190L)
+        if (impactSpeed > 450f) {
+            target.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    private fun animateBubbleInertia(initialVx: Float, initialVy: Float) {
+        cancelInertia()
+        var vx = initialVx.coerceIn(-4600f, 4600f)
+        var vy = initialVy.coerceIn(-4600f, 4600f)
+        val releaseSpeed = hypot(vx.toDouble(), vy.toDouble()).toFloat()
+
+        // Gentle drop near screen edge -> immediately tuck into arrow tab
+        val initialScreenW = currentScreenSize().first
+        if (releaseSpeed < 360f) {
+            when {
+                anchorX <= edgeSnapPx -> {
+                    dockedRight = false
+                    applyMode(Mode.COLLAPSED, persist = true)
+                }
+                anchorX + bubbleSizePx >= initialScreenW - edgeSnapPx -> {
+                    dockedRight = true
+                    applyMode(Mode.COLLAPSED, persist = true)
+                }
+                else -> applyMode(Mode.BUBBLE, persist = true)
+            }
+            return
+        }
+
+        var posX = anchorX.toFloat()
+        var posY = anchorY.toFloat()
+        var lastFrameNs = 0L
+        val bounceRestitution = 0.62f
+        val friction = 3.2f
+        val stopSpeed = 52f
+        val hardFling = releaseSpeed >= 950f
+
+        val callback = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (!isRunning || overlayView == null || inertiaCallback !== this) return
+
+                if (lastFrameNs == 0L) {
+                    lastFrameNs = frameTimeNanos
+                    Choreographer.getInstance().postFrameCallback(this)
+                    return
+                }
+
+                val dt = ((frameTimeNanos - lastFrameNs) / 1_000_000_000.0).toFloat().coerceIn(0.004f, 0.032f)
+                lastFrameNs = frameTimeNanos
+
+                val (screenW, screenH) = currentScreenSize()
+                val maxX = (screenW - bubbleSizePx).coerceAtLeast(0).toFloat()
+                val maxY = (screenH - bubbleSizePx - dp(12)).coerceAtLeast(minY).toFloat()
+                val minYf = minY.toFloat()
+
+                posX += vx * dt
+                posY += vy * dt
+
+                var bounced = false
+                var impactSpeed = 0f
+
+                if (posX < 0f) {
+                    posX = 0f
+                    if (vx < 0f) {
+                        impactSpeed = maxOf(impactSpeed, abs(vx))
+                        vx = -vx * bounceRestitution
+                        bounced = true
+                    }
+                } else if (posX > maxX) {
+                    posX = maxX
+                    if (vx > 0f) {
+                        impactSpeed = maxOf(impactSpeed, abs(vx))
+                        vx = -vx * bounceRestitution
+                        bounced = true
+                    }
+                }
+
+                if (posY < minYf) {
+                    posY = minYf
+                    if (vy < 0f) {
+                        impactSpeed = maxOf(impactSpeed, abs(vy))
+                        vy = -vy * bounceRestitution
+                        bounced = true
+                    }
+                } else if (posY > maxY) {
+                    posY = maxY
+                    if (vy > 0f) {
+                        impactSpeed = maxOf(impactSpeed, abs(vy))
+                        vy = -vy * bounceRestitution
+                        bounced = true
+                    }
+                }
+
+                if (bounced) {
+                    triggerBounceFeedback(bubbleContainer, impactSpeed)
+                }
+
+                // Exponential friction for silky gradual fade-out
+                val decay = exp((-friction * dt).toDouble()).toFloat()
+                vx *= decay
+                vy *= decay
+
+                anchorX = posX.toInt()
+                anchorY = posY.toInt()
+                params.gravity = Gravity.TOP or Gravity.START
+                params.x = anchorX
+                params.y = anchorY
+                safeUpdateLayout()
+
+                val speedNow = hypot(vx.toDouble(), vy.toDouble()).toFloat()
+                if (speedNow <= stopSpeed) {
+                    inertiaCallback = null
+                    when {
+                        !hardFling && anchorX <= edgeSnapPx -> {
+                            dockedRight = false
+                            applyMode(Mode.COLLAPSED, persist = true)
+                        }
+                        !hardFling && anchorX + bubbleSizePx >= screenW - edgeSnapPx -> {
+                            dockedRight = true
+                            applyMode(Mode.COLLAPSED, persist = true)
+                        }
+                        else -> applyMode(Mode.BUBBLE, persist = true)
+                    }
+                } else {
+                    Choreographer.getInstance().postFrameCallback(this)
+                }
+            }
+        }
+        inertiaCallback = callback
+        Choreographer.getInstance().postFrameCallback(callback)
+    }
+
+    private fun animateEdgeTabInertia(initialVy: Float) {
+        cancelInertia()
+        var vy = initialVy.coerceIn(-4000f, 4000f)
+        if (abs(vy) < 120f) {
+            applyMode(Mode.COLLAPSED, persist = true)
+            return
+        }
+
+        var posY = anchorY.toFloat()
+        var lastFrameNs = 0L
+        val bounceRestitution = 0.56f
+        val friction = 3.5f
+        val stopSpeed = 52f
+
+        val callback = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (!isRunning || overlayView == null || inertiaCallback !== this) return
+
+                if (lastFrameNs == 0L) {
+                    lastFrameNs = frameTimeNanos
+                    Choreographer.getInstance().postFrameCallback(this)
+                    return
+                }
+
+                val dt = ((frameTimeNanos - lastFrameNs) / 1_000_000_000.0).toFloat().coerceIn(0.004f, 0.032f)
+                lastFrameNs = frameTimeNanos
+
+                val maxY = (currentScreenSize().second - tabHeightPx - dp(12)).coerceAtLeast(minY).toFloat()
+                val minYf = minY.toFloat()
+
+                posY += vy * dt
+                var impactSpeed = 0f
+                if (posY < minYf) {
+                    posY = minYf
+                    if (vy < 0f) {
+                        impactSpeed = abs(vy)
+                        vy = -vy * bounceRestitution
+                    }
+                } else if (posY > maxY) {
+                    posY = maxY
+                    if (vy > 0f) {
+                        impactSpeed = abs(vy)
+                        vy = -vy * bounceRestitution
+                    }
+                }
+                if (impactSpeed > 0f) {
+                    triggerBounceFeedback(edgeTab, impactSpeed)
+                }
+
+                vy *= exp((-friction * dt).toDouble()).toFloat()
+
+                anchorY = posY.toInt()
+                params.y = anchorY
+                safeUpdateLayout()
+
+                if (abs(vy) <= stopSpeed) {
+                    inertiaCallback = null
+                    applyMode(Mode.COLLAPSED, persist = true)
+                } else {
+                    Choreographer.getInstance().postFrameCallback(this)
+                }
+            }
+        }
+        inertiaCallback = callback
+        Choreographer.getInstance().postFrameCallback(callback)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun attachBubbleTouchListener() {
         var initialX = 0
@@ -527,18 +753,38 @@ class OverlayService : Service() {
         var initialTouchX = 0f
         var initialTouchY = 0f
         var moved = false
+        var velocityTracker: VelocityTracker? = null
+        var smoothVx = 0f
+        var smoothVy = 0f
 
         bubbleIcon.setOnTouchListener { _, event ->
-            when (event.action) {
+            val rawEvent = MotionEvent.obtain(event)
+            rawEvent.setLocation(event.rawX, event.rawY)
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    cancelInertia()
+                    velocityTracker?.recycle()
+                    velocityTracker = VelocityTracker.obtain().apply { addMovement(rawEvent) }
+                    smoothVx = 0f
+                    smoothVy = 0f
+
                     initialX = anchorX
                     initialY = anchorY
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
                     moved = false
+                    animateViewScale(bubbleContainer, 1.05f, 95L)
+                    rawEvent.recycle()
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.let { vt ->
+                        vt.addMovement(rawEvent)
+                        vt.computeCurrentVelocity(1000, 4600f)
+                        // Low-pass filter keeps momentum feeling smooth and organic
+                        smoothVx = smoothVx * 0.55f + vt.xVelocity * 0.45f
+                        smoothVy = smoothVy * 0.55f + vt.yVelocity * 0.45f
+                    }
                     val dx = (event.rawX - initialTouchX).toInt()
                     val dy = (event.rawY - initialTouchY).toInt()
                     if (!moved && (abs(dx) > dragSlopPx || abs(dy) > dragSlopPx)) {
@@ -551,14 +797,32 @@ class OverlayService : Service() {
                     if (moved) {
                         anchorX = clampBubbleX(initialX + dx)
                         anchorY = clampY(initialY + dy, bubbleSizePx)
+                        params.gravity = Gravity.TOP or Gravity.START
                         params.x = anchorX
                         params.y = anchorY
                         safeUpdateLayout()
                         updateDismissHover(event.rawX, event.rawY)
+
+                        val speed = hypot(smoothVx.toDouble(), smoothVy.toDouble()).toFloat()
+                        val targetScale = (1.04f + (speed / 3000f).coerceIn(0f, 0.06f))
+                        bubbleContainer.scaleX = bubbleContainer.scaleX * 0.7f + targetScale * 0.3f
+                        bubbleContainer.scaleY = bubbleContainer.scaleY * 0.7f + targetScale * 0.3f
                     }
+                    rawEvent.recycle()
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    velocityTracker?.let { vt ->
+                        vt.addMovement(rawEvent)
+                        vt.computeCurrentVelocity(1000, 4600f)
+                        smoothVx = smoothVx * 0.5f + vt.xVelocity * 0.5f
+                        smoothVy = smoothVy * 0.5f + vt.yVelocity * 0.5f
+                        vt.recycle()
+                    }
+                    velocityTracker = null
+                    rawEvent.recycle()
+
+                    animateViewScale(bubbleContainer, 1f, 240L)
                     showDismissZone(false)
                     if (!moved) {
                         val next = if (mode == Mode.PANEL) Mode.BUBBLE else Mode.PANEL
@@ -568,24 +832,14 @@ class OverlayService : Service() {
                         bubbleIcon.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         stopSelf()
                     } else {
-                        val screenW = currentScreenSize().first
-                        when {
-                            anchorX <= edgeSnapPx -> {
-                                dockedRight = false
-                                applyMode(Mode.COLLAPSED, persist = true)
-                            }
-                            anchorX + bubbleSizePx >= screenW - edgeSnapPx -> {
-                                dockedRight = true
-                                applyMode(Mode.COLLAPSED, persist = true)
-                            }
-                            else -> {
-                                applyMode(Mode.BUBBLE, persist = true)
-                            }
-                        }
+                        animateBubbleInertia(smoothVx, smoothVy)
                     }
                     true
                 }
-                else -> false
+                else -> {
+                    rawEvent.recycle()
+                    false
+                }
             }
         }
     }
@@ -597,18 +851,37 @@ class OverlayService : Service() {
         var initialTouchY = 0f
         var moved = false
         var poppedToBubble = false
+        var velocityTracker: VelocityTracker? = null
+        var smoothVx = 0f
+        var smoothVy = 0f
 
         edgeTab.setOnTouchListener { _, event ->
-            when (event.action) {
+            val rawEvent = MotionEvent.obtain(event)
+            rawEvent.setLocation(event.rawX, event.rawY)
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    cancelInertia()
+                    velocityTracker?.recycle()
+                    velocityTracker = VelocityTracker.obtain().apply { addMovement(rawEvent) }
+                    smoothVx = 0f
+                    smoothVy = 0f
+
                     initialY = anchorY
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
                     moved = false
                     poppedToBubble = false
+                    animateViewScale(edgeTab, 1.06f, 95L)
+                    rawEvent.recycle()
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.let { vt ->
+                        vt.addMovement(rawEvent)
+                        vt.computeCurrentVelocity(1000, 4600f)
+                        smoothVx = smoothVx * 0.55f + vt.xVelocity * 0.45f
+                        smoothVy = smoothVy * 0.55f + vt.yVelocity * 0.45f
+                    }
                     val dx = (event.rawX - initialTouchX).toInt()
                     val dy = (event.rawY - initialTouchY).toInt()
                     if (!moved && (abs(dx) > dragSlopPx || abs(dy) > dragSlopPx)) {
@@ -620,11 +893,14 @@ class OverlayService : Service() {
                         if (pulledAway && !poppedToBubble) {
                             poppedToBubble = true
                             mode = Mode.BUBBLE
+                            edgeTab.scaleX = 1f
+                            edgeTab.scaleY = 1f
                             params.gravity = Gravity.TOP or Gravity.START
                             bubbleContainer.visibility = View.VISIBLE
                             edgeTab.visibility = View.GONE
                             expandedPanel.visibility = View.GONE
                             syncProgressBadgePlacement()
+                            animateViewScale(bubbleContainer, 1.06f, 110L)
                         }
 
                         if (poppedToBubble) {
@@ -641,9 +917,22 @@ class OverlayService : Service() {
                         safeUpdateLayout()
                         updateDismissHover(event.rawX, event.rawY)
                     }
+                    rawEvent.recycle()
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    velocityTracker?.let { vt ->
+                        vt.addMovement(rawEvent)
+                        vt.computeCurrentVelocity(1000, 4600f)
+                        smoothVx = smoothVx * 0.5f + vt.xVelocity * 0.5f
+                        smoothVy = smoothVy * 0.5f + vt.yVelocity * 0.5f
+                        vt.recycle()
+                    }
+                    velocityTracker = null
+                    rawEvent.recycle()
+
+                    animateViewScale(edgeTab, 1f, 220L)
+                    animateViewScale(bubbleContainer, 1f, 240L)
                     showDismissZone(false)
                     if (!moved) {
                         val screenW = currentScreenSize().first
@@ -658,26 +947,16 @@ class OverlayService : Service() {
                         edgeTab.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         stopSelf()
                     } else if (poppedToBubble) {
-                        val screenW = currentScreenSize().first
-                        when {
-                            anchorX <= edgeSnapPx -> {
-                                dockedRight = false
-                                applyMode(Mode.COLLAPSED, persist = true)
-                            }
-                            anchorX + bubbleSizePx >= screenW - edgeSnapPx -> {
-                                dockedRight = true
-                                applyMode(Mode.COLLAPSED, persist = true)
-                            }
-                            else -> {
-                                applyMode(Mode.BUBBLE, persist = true)
-                            }
-                        }
+                        animateBubbleInertia(smoothVx, smoothVy)
                     } else {
-                        applyMode(Mode.COLLAPSED, persist = true)
+                        animateEdgeTabInertia(smoothVy)
                     }
                     true
                 }
-                else -> false
+                else -> {
+                    rawEvent.recycle()
+                    false
+                }
             }
         }
     }
@@ -840,6 +1119,7 @@ class OverlayService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        cancelInertia()
         repositionForCurrentScreen()
         // Some OEMs (OnePlus/ColorOS/MIUI) finalize WindowMetrics one frame after onConfigurationChanged
         mainHandler.postDelayed({ repositionForCurrentScreen() }, 90L)
@@ -1082,6 +1362,7 @@ class OverlayService : Service() {
     override fun onDestroy() {
         isRunning = false
         isReadingClipboard = false
+        cancelInertia()
         mainHandler.removeCallbacksAndMessages(null)
         hideBadgeJob?.cancel()
         downloadQueue.close()
