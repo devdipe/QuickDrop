@@ -818,7 +818,9 @@ class OverlayService : Service() {
                     if (!moved && (abs(dx) > dragSlopPx || abs(dy) > dragSlopPx)) {
                         moved = true
                         if (mode == Mode.PANEL) {
-                            applyMode(Mode.BUBBLE, persist = false)
+                            mode = Mode.BUBBLE
+                            expandedPanel.visibility = View.GONE
+                            syncProgressBadgePlacement()
                         }
                         showDismissZone(true)
                     }
@@ -832,7 +834,9 @@ class OverlayService : Service() {
                         updateDismissHover(event.rawX, event.rawY)
 
                         val speed = hypot(smoothVx.toDouble(), smoothVy.toDouble()).toFloat()
-                        val targetScale = (1.04f + (speed / 3000f).coerceIn(0f, 0.06f))
+                        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                        val speedDp = speed / density
+                        val targetScale = (1.03f + ((speedDp - 250f) / 1500f).coerceIn(0f, 0.06f))
                         bubbleContainer.scaleX = bubbleContainer.scaleX * 0.7f + targetScale * 0.3f
                         bubbleContainer.scaleY = bubbleContainer.scaleY * 0.7f + targetScale * 0.3f
                     }
@@ -874,6 +878,7 @@ class OverlayService : Service() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun attachEdgeTabTouchListener() {
+        var initialX = 0
         var initialY = 0
         var initialTouchX = 0f
         var initialTouchY = 0f
@@ -894,6 +899,8 @@ class OverlayService : Service() {
                     smoothVx = 0f
                     smoothVy = 0f
 
+                    val screenW = currentScreenSize().first
+                    initialX = if (dockedRight) (screenW - bubbleSizePx).coerceAtLeast(0) else 0
                     initialY = anchorY
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
@@ -928,13 +935,14 @@ class OverlayService : Service() {
                             edgeTab.visibility = View.GONE
                             expandedPanel.visibility = View.GONE
                             syncProgressBadgePlacement()
-                            animateViewScale(bubbleContainer, 1.06f, 110L)
+                            animateViewScale(bubbleContainer, 1.05f, 110L)
                         }
 
                         if (poppedToBubble) {
+                            // Use relative deltas instead of event.rawY so status bar height never causes a vertical teleport
                             params.gravity = Gravity.TOP or Gravity.START
-                            anchorX = clampBubbleX(event.rawX.toInt() - bubbleSizePx / 2)
-                            anchorY = clampY(event.rawY.toInt() - bubbleSizePx / 2, bubbleSizePx)
+                            anchorX = clampBubbleX(initialX + dx)
+                            anchorY = clampY(initialY + dy, bubbleSizePx)
                             params.x = anchorX
                             params.y = anchorY
                         } else {
