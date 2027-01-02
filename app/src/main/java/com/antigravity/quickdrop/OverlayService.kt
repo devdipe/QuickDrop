@@ -97,9 +97,11 @@ class OverlayService : Service() {
     private lateinit var topRow: LinearLayout
     private lateinit var expandedPanel: LinearLayout
     private lateinit var bubbleContainer: FrameLayout
-    private lateinit var bubbleIcon: ImageView
+    private lateinit var bubbleScaleGroup: FrameLayout
+    private lateinit var bubbleIcon: FillableIconView
     private lateinit var progressRing: CircleProgressRingView
-    private lateinit var edgeTab: ImageView
+    private lateinit var edgeTabContainer: FrameLayout
+    private lateinit var edgeTab: FillableIconView
     private lateinit var tvProgressSide: TextView
     private lateinit var tvProgressBelow: TextView
     private lateinit var params: WindowManager.LayoutParams
@@ -136,9 +138,9 @@ class OverlayService : Service() {
         AppLogger.log("SVC", "OverlayService created", this)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
-        bubbleSizePx = dp(48)
+        bubbleSizePx = dp(56)
         tabWidthPx = dp(22)
-        tabHeightPx = dp(52)
+        tabHeightPx = dp(62)
         panelGapPx = dp(6)
         edgeSnapPx = dp(24)
         dragSlopPx = dp(6)
@@ -380,9 +382,12 @@ class OverlayService : Service() {
             if (tvProgressSide.visibility != View.GONE) tvProgressSide.visibility = View.GONE
             if (tvProgressBelow.visibility != View.GONE) tvProgressBelow.visibility = View.GONE
             progressRing.setProgress(0, visible = false)
+            bubbleIcon.setFillProgress(0, visible = false)
+            edgeTab.setFillProgress(0, visible = false)
             return
         }
 
+        val showIconFill = currentBadgeText != "!"
         if (mode == Mode.COLLAPSED) {
             progressRing.setProgress(0, visible = false)
             if (tvProgressBelow.visibility != View.GONE) tvProgressBelow.visibility = View.GONE
@@ -394,10 +399,14 @@ class OverlayService : Service() {
                 Gravity.TOP or Gravity.START
             }
             params.x = 0
+            bubbleIcon.setFillProgress(0, visible = false)
+            edgeTab.setFillProgress(currentPercent, visible = showIconFill)
         } else {
             if (tvProgressSide.visibility != View.GONE) tvProgressSide.visibility = View.GONE
             if (tvProgressBelow.visibility != View.VISIBLE) tvProgressBelow.visibility = View.VISIBLE
             progressRing.setProgress(currentPercent, visible = true)
+            edgeTab.setFillProgress(0, visible = false)
+            bubbleIcon.setFillProgress(currentPercent, visible = showIconFill)
         }
     }
 
@@ -475,8 +484,10 @@ class OverlayService : Service() {
         topRow = view.findViewById(R.id.topRow)
         expandedPanel = view.findViewById(R.id.expandedPanel)
         bubbleContainer = view.findViewById(R.id.bubbleContainer)
+        bubbleScaleGroup = view.findViewById(R.id.bubbleScaleGroup)
         bubbleIcon = view.findViewById(R.id.bubbleIcon)
         progressRing = view.findViewById(R.id.progressRing)
+        edgeTabContainer = view.findViewById(R.id.edgeTabContainer)
         edgeTab = view.findViewById(R.id.edgeTab)
         tvProgressSide = view.findViewById(R.id.tvProgressSide)
         tvProgressBelow = view.findViewById(R.id.tvProgressBelow)
@@ -666,7 +677,7 @@ class OverlayService : Service() {
                 }
 
                 if (bounced) {
-                    triggerBounceFeedback(bubbleContainer, impactSpeed)
+                    triggerBounceFeedback(bubbleScaleGroup, impactSpeed)
                 }
 
                 // Exponential friction for silky gradual fade-out
@@ -801,7 +812,7 @@ class OverlayService : Service() {
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
                     moved = false
-                    animateViewScale(bubbleContainer, 1.05f, 95L)
+                    animateViewScale(bubbleScaleGroup, 1.05f, 95L)
                     rawEvent.recycle()
                     true
                 }
@@ -837,8 +848,8 @@ class OverlayService : Service() {
                         val density = resources.displayMetrics.density.coerceAtLeast(1f)
                         val speedDp = speed / density
                         val targetScale = (1.03f + ((speedDp - 250f) / 1500f).coerceIn(0f, 0.06f))
-                        bubbleContainer.scaleX = bubbleContainer.scaleX * 0.7f + targetScale * 0.3f
-                        bubbleContainer.scaleY = bubbleContainer.scaleY * 0.7f + targetScale * 0.3f
+                        bubbleScaleGroup.scaleX = bubbleScaleGroup.scaleX * 0.7f + targetScale * 0.3f
+                        bubbleScaleGroup.scaleY = bubbleScaleGroup.scaleY * 0.7f + targetScale * 0.3f
                     }
                     rawEvent.recycle()
                     true
@@ -854,7 +865,7 @@ class OverlayService : Service() {
                     velocityTracker = null
                     rawEvent.recycle()
 
-                    animateViewScale(bubbleContainer, 1f, 240L)
+                    animateViewScale(bubbleScaleGroup, 1f, 240L)
                     showDismissZone(false)
                     if (!moved) {
                         val next = if (mode == Mode.PANEL) Mode.BUBBLE else Mode.PANEL
@@ -932,10 +943,10 @@ class OverlayService : Service() {
                             edgeTab.scaleY = 1f
                             params.gravity = Gravity.TOP or Gravity.START
                             bubbleContainer.visibility = View.VISIBLE
-                            edgeTab.visibility = View.GONE
+                            edgeTabContainer.visibility = View.GONE
                             expandedPanel.visibility = View.GONE
                             syncProgressBadgePlacement()
-                            animateViewScale(bubbleContainer, 1.05f, 110L)
+                            animateViewScale(bubbleScaleGroup, 1.05f, 110L)
                         }
 
                         if (poppedToBubble) {
@@ -968,7 +979,7 @@ class OverlayService : Service() {
                     rawEvent.recycle()
 
                     animateViewScale(edgeTab, 1f, 220L)
-                    animateViewScale(bubbleContainer, 1f, 240L)
+                    animateViewScale(bubbleScaleGroup, 1f, 240L)
                     showDismissZone(false)
                     if (!moved) {
                         val screenW = currentScreenSize().first
@@ -1005,23 +1016,32 @@ class OverlayService : Service() {
             Mode.COLLAPSED -> {
                 expandedPanel.visibility = View.GONE
                 bubbleContainer.visibility = View.GONE
-                edgeTab.visibility = View.VISIBLE
+                edgeTabContainer.visibility = View.VISIBLE
+                val tabLp = edgeTab.layoutParams as FrameLayout.LayoutParams
                 if (dockedRight) {
                     edgeTab.setBackgroundResource(R.drawable.bg_edge_tab_right)
                     edgeTab.setImageResource(R.drawable.ic_chevron_left)
+                    tabLp.marginStart = dp(4)
+                    tabLp.marginEnd = 0
+                    edgeTab.pivotX = tabWidthPx.toFloat()
                     params.gravity = Gravity.TOP or Gravity.END
                 } else {
                     edgeTab.setBackgroundResource(R.drawable.bg_edge_tab_left)
                     edgeTab.setImageResource(R.drawable.ic_chevron_right)
+                    tabLp.marginStart = 0
+                    tabLp.marginEnd = dp(4)
+                    edgeTab.pivotX = 0f
                     params.gravity = Gravity.TOP or Gravity.START
                 }
+                edgeTab.pivotY = dp(26).toFloat()
+                edgeTab.layoutParams = tabLp
                 params.x = 0
                 anchorY = clampY(anchorY, tabHeightPx)
                 params.y = anchorY
             }
             Mode.BUBBLE -> {
                 expandedPanel.visibility = View.GONE
-                edgeTab.visibility = View.GONE
+                edgeTabContainer.visibility = View.GONE
                 bubbleContainer.visibility = View.VISIBLE
                 params.gravity = Gravity.TOP or Gravity.START
                 anchorX = clampBubbleX(anchorX)
@@ -1030,7 +1050,7 @@ class OverlayService : Service() {
                 params.y = anchorY
             }
             Mode.PANEL -> {
-                edgeTab.visibility = View.GONE
+                edgeTabContainer.visibility = View.GONE
                 bubbleContainer.visibility = View.VISIBLE
                 expandedPanel.visibility = View.VISIBLE
                 params.gravity = Gravity.TOP or Gravity.START
